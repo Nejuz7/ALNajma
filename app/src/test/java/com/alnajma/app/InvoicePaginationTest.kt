@@ -6,7 +6,7 @@ import org.junit.Test
 
 class InvoicePaginationTest {
     @Test fun requestedInvoiceSizesFitAcrossPages() {
-        val expectedPages = mapOf(1 to 1, 7 to 1, 28 to 2, 50 to 3)
+        val expectedPages = mapOf(1 to 1, 7 to 1, 15 to 1, 20 to 2)
         expectedPages.forEach { (count, pageCount) ->
             val ranges = paginateInvoiceRows(List(count) { 23f })
             assertEquals("$count items", pageCount, ranges.size)

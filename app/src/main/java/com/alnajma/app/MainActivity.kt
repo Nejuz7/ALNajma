@@ -670,16 +670,24 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, true)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(navy) }
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(10), dp(20), dp(8)); setBackgroundColor(Color.rgb(3, 14, 31))
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(8), dp(12), dp(8)); setBackgroundColor(Color.rgb(3, 14, 31))
         }
+        val brandBlock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
         val brand = TextView(this).apply {
             text = SpannableString("AL NAJMA").apply { setSpan(ForegroundColorSpan(cyan), 3, 8, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
             textSize = 21f; letterSpacing = 0.06f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
         }
-        header.addView(brand)
-        header.addView(TextView(this).apply {
+        brandBlock.addView(brand)
+        brandBlock.addView(TextView(this).apply {
             text = "NETWORKING & SECURITY SYSTEMS"; textSize = 9f; letterSpacing = 0.08f; setTextColor(0xFF8CE8FF.toInt())
         })
+        header.addView(brandBlock, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(TextView(this).apply {
+            text = "⚙"; textSize = 27f; gravity = Gravity.CENTER; contentDescription = "Settings"
+            setTextColor(cyan); setPadding(dp(10), 0, dp(6), 0)
+            setOnClickListener { showSettings() }
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
         root.addView(header, LinearLayout.LayoutParams(-1, dp(64)))
 
         val scroll = ScrollView(this)
@@ -739,6 +747,36 @@ class MainActivity : ComponentActivity() {
         }
         addView(TextView(this@MainActivity).apply { text = label; textSize = 10f; setTextColor(Color.rgb(167, 199, 228)) })
         addView(TextView(this@MainActivity).apply { text = value; textSize = 17f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD })
+    }
+
+    private fun showSettings() {
+        base("Settings", dark = true)
+        val info = card()
+        info.addView(text("AL NAJMA", 19f, Color.WHITE, true))
+        info.addView(text("Developer / maintainer: NejuZ", 13f, muted))
+        val packageInfo = packageManager.getPackageInfo(packageName, 0)
+        val installedCode = if (android.os.Build.VERSION.SDK_INT >= 28) packageInfo.longVersionCode else @Suppress("DEPRECATION") packageInfo.versionCode.toLong()
+        info.addView(text("Installed version: ${packageInfo.versionName ?: "unknown"} ($installedCode)", 13f, muted))
+        addCard(info)
+
+        val updates = card()
+        updates.addView(text("Application updates", 17f, cyan, true))
+        updates.addView(text("Current version: ${packageInfo.versionName ?: "unknown"} ($installedCode)", 13f, Color.WHITE))
+        updates.addView(text("Latest version: unavailable", 13f, muted))
+        val status = text("Private update service is not configured. No update request was sent.", 13f, muted)
+        updates.addView(status)
+        updates.addView(text("Required configuration: Supabase project URL and public anon key, an authenticated release API that authorizes exactly two users, a private app-releases bucket, and the existing production signing certificate.", 12f, muted))
+        val prefs = getSharedPreferences("app_updates", MODE_PRIVATE)
+        val lastCheckText = text("Last update check: ${prefs.getString("last_check", "Never")}", 12f, muted)
+        updates.addView(lastCheckText)
+        updates.addView(button("Check for Updates") {
+            status.text = "Update check unavailable: the authenticated private release API is not configured."
+            val checkedAt = SimpleDateFormat("dd MMM yyyy HH:mm", Locale.getDefault()).format(Date())
+            lastCheckText.text = "Last update check: $checkedAt"
+            prefs.edit().putString("last_check", checkedAt).putString("last_status", status.text.toString()).apply()
+        })
+        updates.addView(text("Release notes: none available until the private release service is configured.", 12f, muted))
+        addCard(updates)
     }
 
     private fun showCalculator() {
@@ -1430,6 +1468,41 @@ class MainActivity : ComponentActivity() {
         canvas.restore()
     }
 
+    private fun drawInvoiceServiceIcon(canvas: Canvas, kind: Int, centerX: Float, centerY: Float, paint: Paint) {
+        val path = android.graphics.Path()
+        when (kind) {
+            0 -> {
+                canvas.drawRoundRect(centerX - 8f, centerY - 8f, centerX + 8f, centerY + 8f, 2f, 2f, paint)
+                canvas.drawLine(centerX - 4f, centerY - 4f, centerX + 4f, centerY + 4f, paint)
+                canvas.drawCircle(centerX - 5f, centerY - 5f, 1.7f, paint)
+                canvas.drawCircle(centerX + 5f, centerY + 5f, 1.7f, paint)
+            }
+            1 -> {
+                canvas.drawLine(centerX, centerY - 7f, centerX - 7f, centerY + 5f, paint)
+                canvas.drawLine(centerX, centerY - 7f, centerX + 7f, centerY + 5f, paint)
+                canvas.drawLine(centerX - 7f, centerY + 5f, centerX + 7f, centerY + 5f, paint)
+                listOf(0f to -7f, -7f to 5f, 7f to 5f).forEach { (x, y) ->
+                    canvas.drawCircle(centerX + x, centerY + y, 2f, paint)
+                }
+            }
+            2 -> {
+                path.moveTo(centerX - 8f, centerY - 5f); path.lineTo(centerX + 8f, centerY - 2f)
+                path.lineTo(centerX + 3f, centerY + 4f); path.lineTo(centerX - 5f, centerY + 4f); path.close()
+                canvas.drawPath(path, paint)
+                canvas.drawLine(centerX - 1f, centerY + 4f, centerX - 1f, centerY + 8f, paint)
+                canvas.drawLine(centerX - 5f, centerY + 8f, centerX + 4f, centerY + 8f, paint)
+                canvas.drawCircle(centerX + 5f, centerY, 1.5f, paint)
+            }
+            else -> {
+                path.moveTo(centerX - 7f, centerY + 5f); path.quadTo(centerX - 2f, centerY - 7f, centerX + 8f, centerY - 3f)
+                canvas.drawPath(path, paint)
+                canvas.drawLine(centerX - 3f, centerY + 5f, centerX + 3f, centerY + 8f, paint)
+                canvas.drawLine(centerX - 6f, centerY + 9f, centerX + 6f, centerY + 9f, paint)
+                canvas.drawLine(centerX + 1f, centerY - 1f, centerX + 8f, centerY - 7f, paint)
+            }
+        }
+    }
+
     private fun drawInvoiceNetworkBackground(canvas: Canvas, pageWidth: Float, pageHeight: Float) {
         val networkLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(24, 64, 155, 215)
@@ -1537,11 +1610,9 @@ class MainActivity : ComponentActivity() {
         val pageRanges = paginateInvoiceRows(rowHeights)
         val blue = Color.rgb(0, 145, 224)
         val darkBlue = Color.rgb(5, 25, 52)
-        val paleBlue = Color.rgb(223, 244, 255)
         val gridBlue = Color.rgb(57, 155, 218)
         val textBlue = Color.rgb(15, 39, 68)
         val lightBlue = Color.rgb(246, 251, 255)
-        val grey = Color.rgb(91, 108, 130)
 
         fun paint(color: Int, size: Float, bold: Boolean = false): Paint =
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1550,7 +1621,6 @@ class MainActivity : ComponentActivity() {
                 typeface = if (bold) Typeface.create("sans-serif", Typeface.BOLD) else Typeface.create("sans-serif", Typeface.NORMAL)
             }
         val p = paint(textBlue, 9f)
-        val small = paint(grey, 7.5f)
         val white = paint(Color.WHITE, 9f, true)
         val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = gridBlue; strokeWidth = 0.8f }
         val thin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(190, 216, 239); strokeWidth = 0.6f }
@@ -1562,65 +1632,60 @@ class MainActivity : ComponentActivity() {
         val rowCount = if (pageIndex == pageRanges.lastIndex) maxOf(maxRows, pageLines.size) else pageLines.size
         val tableBottom = top + headerH + pageRowHeights.sum() + (rowCount - pageLines.size) * 23f
         val totalsTop = tableBottom + 14f
-        val footerY = maxOf(812f, totalsTop + 4 * 20f + 28f)
+        val footerY = maxOf(785f, totalsTop + 4 * 20f + 18f)
         val pageHeight = 842
         val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIndex + 1).create())
         val canvas = page.canvas
         canvas.drawColor(Color.WHITE)
         drawInvoiceNetworkBackground(canvas, pageWidth.toFloat(), pageHeight.toFloat())
 
-        // Company brand at the upper-left, with the reference navy/blue wordmark style.
-        val brandNavy = paint(darkBlue, 22f, true)
-        val brandBlue = paint(blue, 22f, true)
-        canvas.drawText("AL ", 36f, 48f, brandNavy)
-        canvas.drawText("NAJMA", 36f + brandNavy.measureText("AL "), 48f, brandBlue)
-        val subtitle = if (arabic) "أنظمة الشبكات والأمن والأقمار الصناعية" else "NETWORKING, SECURITY & SATELLITE SOLUTIONS"
-        val subtitlePaint = paint(darkBlue, 7.2f, true)
-        if (arabic) {
-            drawInvoiceText(canvas, subtitle, 36f, 360f, 67f, subtitlePaint, Layout.Alignment.ALIGN_OPPOSITE)
-        } else {
-            var subtitleX = 36f
-            subtitle.forEach { letter ->
-                canvas.drawText(letter.toString(), subtitleX, 67f, subtitlePaint)
-                subtitleX += subtitlePaint.measureText(letter.toString()) + 1.25f
-            }
+        // The approved AL NAJMA wordmark is cropped from the supplied Arabic invoice reference.
+        val wordmark = BitmapFactory.decodeResource(resources, R.drawable.alnajma_invoice_wordmark)
+        if (wordmark != null) {
+            val markWidth = 190f
+            val markHeight = markWidth * wordmark.height / wordmark.width
+            canvas.drawBitmap(wordmark, null, android.graphics.RectF(35f, 8f, 35f + markWidth, 8f + markHeight),
+                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            wordmark.recycle()
         }
+        val subtitle = if (arabic) "أنظمة الشبكات والأمن والأقمار الصناعية" else "Networking, Security & Satellite Solutions"
+        val subtitlePaint = paint(darkBlue, 7.2f, true)
+        drawInvoiceText(canvas, subtitle, 36f, 277f, 68f, subtitlePaint)
         val contactName = paint(textBlue, 8.2f, true)
         val contactPhone = paint(textBlue, 7.5f)
         val firstContact = if (arabic) "نجيب" else "Nejeeb"
         val secondContact = if (arabic) "مشهوك" else "Mahshook"
         canvas.drawLine(28f, 91f, 567f, 91f, line)
 
-        // Compact three-column details: contacts, invoice metadata, customer.
+        // Approved compact order: company contacts, customer, then invoice date and number.
         val label = paint(textBlue, 9f)
         val value = paint(textBlue, 10f, true)
         canvas.drawLine(207f, 104f, 207f, 171f, line)
-        canvas.drawLine(385f, 104f, 385f, 171f, line)
+        canvas.drawLine(397f, 104f, 397f, 171f, line)
         drawInvoiceText(canvas, firstContact, 38f, 197f, 119f, contactName)
         canvas.drawText("+965 66995128", 38f, 132f, contactPhone)
         drawInvoiceText(canvas, secondContact, 38f, 197f, 151f, contactName)
         canvas.drawText("+965 66679720", 38f, 164f, contactPhone)
 
         val invoiceNo = currentInvoiceNo.ifBlank { "AN-${System.currentTimeMillis().toString().takeLast(6)}" }
-        drawInvoiceText(canvas, if (arabic) "رقم الفاتورة" else "INVOICE NO.", 218f, 374f, 119f, label)
-        canvas.drawText(invoiceNo, 218f, 134f, value)
-        drawInvoiceText(canvas, if (arabic) "التاريخ" else "DATE", 218f, 374f, 151f, label)
-        canvas.drawText(invoiceDate, 218f, 166f, value)
-
-        drawInvoiceText(canvas, if (arabic) "العميل:" else "CUSTOMER", 396f, 559f, 119f, label)
-        drawInvoiceText(canvas, customer.ifBlank { "—" }.take(34), 396f, 559f, 134f, value)
+        drawInvoiceText(canvas, if (arabic) "العميل" else "CUSTOMER", 220f, 387f, 119f, label)
+        if (customer.isNotBlank()) drawInvoiceText(canvas, customer.take(34), 220f, 387f, 135f, value)
         if (customerPhone.isNotBlank()) {
-            drawInvoiceText(canvas, if (arabic) "الهاتف:" else "Phone:", 396f, 440f, 151f, label)
-            drawInvoiceText(canvas, customerPhone.take(24), 440f, 559f, 151f, p)
+            drawInvoiceText(canvas, if (arabic) "الهاتف:" else "Phone:", 220f, 267f, 154f, label)
+            drawInvoiceText(canvas, customerPhone.take(24), 270f, 387f, 154f, p)
         }
         if (customerAddress.isNotBlank()) {
-            drawInvoiceText(canvas, if (arabic) "العنوان:" else "Address:", 396f, 452f, 166f, label)
-            drawInvoiceText(canvas, customerAddress.take(20), 452f, 559f, 166f, p)
+            drawInvoiceText(canvas, if (arabic) "العنوان:" else "Address:", 220f, 267f, 167f, label)
+            drawInvoiceText(canvas, customerAddress.take(20), 270f, 387f, 167f, p)
         }
+        drawInvoiceText(canvas, if (arabic) "التاريخ" else "DATE", 410f, 557f, 119f, label)
+        canvas.drawText(invoiceDate, 410f, 135f, value)
+        drawInvoiceText(canvas, if (arabic) "رقم الفاتورة" else "INVOICE NO.", 410f, 557f, 151f, label)
+        canvas.drawText(invoiceNo, 410f, 167f, value)
 
         // Product table: five columns with the available width redistributed.
         canvas.drawRect(left, top, xs.last(), top + headerH, paint(darkBlue, 9f, true).apply { style = Paint.Style.FILL })
-        val headers = if (arabic) listOf("#", "المنتج", "الكمية", "السعر (د.ك)", "الإجمالي (د.ك)")
+        val headers = if (arabic) listOf("#", "الصنف", "الكمية", "السعر (د.ك)", "الإجمالي (د.ك)")
             else listOf("#", "Item", "Qty", "Unit Price (KD)", "Total (KD)")
         headers.forEachIndexed { i, h ->
             drawInvoiceText(canvas, h, xs[i], xs[i + 1], top + 18f, white, Layout.Alignment.ALIGN_CENTER)
@@ -1689,30 +1754,53 @@ class MainActivity : ComponentActivity() {
             "رسوم الخدمة" to money(serviceCharge),
             "الإجمالي النهائي" to "${currency} ${money(grandTotal)}"
         ) else listOf(
-            "Subtotal" to money(subtotal),
+            "Gross Amount" to money(subtotal),
             "Discount (${money(discountPercent)}%)" to money(discountAmount),
-            "Service Charges" to money(serviceCharge),
+            "Service Charge" to money(serviceCharge),
             "Total Amount" to "${currency} ${money(grandTotal)}"
         )
+        val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = android.graphics.LinearGradient(tx, totalsTop, tx + tw, totalsTop + rh * 3,
+                Color.rgb(0, 139, 222), Color.rgb(0, 193, 231), android.graphics.Shader.TileMode.CLAMP)
+        }
+        canvas.drawRoundRect(tx, totalsTop, tx + tw, totalsTop + rh * 4, 7f, 7f, paint(Color.WHITE, 1f))
+        canvas.save()
+        val panelClip = android.graphics.Path().apply { addRoundRect(tx, totalsTop, tx + tw, totalsTop + rh * 4, 7f, 7f, android.graphics.Path.Direction.CW) }
+        canvas.clipPath(panelClip)
+        canvas.drawRect(tx, totalsTop, tx + tw, totalsTop + rh * 3, panelPaint)
+        canvas.drawRect(tx, totalsTop + rh * 3, tx + tw, totalsTop + rh * 4, paint(Color.rgb(5, 38, 91), 1f))
+        canvas.restore()
         totalRows.forEachIndexed { i, pair ->
             val yy = totalsTop + i * rh
-            val fill = if (i == totalRows.lastIndex) paleBlue else Color.WHITE
-            canvas.drawRect(tx, yy, tx + tw, yy + rh, paint(fill, 1f).apply { style = Paint.Style.FILL })
-            canvas.drawRect(tx, yy, tx + tw, yy + rh, line)
-            canvas.drawLine(tx + 125f, yy, tx + 125f, yy + rh, line)
             val isTotal = i == totalRows.lastIndex
+            val textColor = Color.WHITE
             drawInvoiceText(canvas, pair.first, tx + 8f, tx + 125f - 8f, yy + 13.5f,
-                paint(textBlue, if (isTotal) 9.2f else 8.5f, isTotal))
-            val amountPaint = paint(textBlue, if (isTotal) 9.2f else 8.5f, true)
+                paint(textColor, if (isTotal) 9.2f else 8.5f, isTotal))
+            val amountPaint = paint(textColor, if (isTotal) 9.2f else 8.5f, true)
             val amountWidth = amountPaint.measureText(pair.second)
             canvas.drawText(pair.second, tx + tw - amountWidth - 7f, yy + 13.5f, amountPaint)
+            if (i > 0) canvas.drawLine(tx + 1f, yy, tx + tw - 1f, yy,
+                Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(75, 255, 255, 255); strokeWidth = 0.5f })
         }
+        val panelOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = gridBlue
+            strokeWidth = 0.8f
+            style = Paint.Style.STROKE
+        }
+        canvas.drawRoundRect(tx, totalsTop, tx + tw, totalsTop + rh * 4, 7f, 7f, panelOutline)
         }
 
         canvas.drawLine(28f, footerY, 567f, footerY, thin)
-        val footer = if (arabic) "إنتركم • شبكات • كاميرات مراقبة • أنظمة الأقمار الصناعية" else
-            "INTERCOM • NETWORKING • CCTV • SATELLITE SYSTEMS"
-        drawInvoiceText(canvas, footer, 42f, 553f, footerY + 14f, small)
+        val footerLabels = if (arabic) listOf("مركزي", "كاميرات مراقبة", "شبكات", "إنتركم")
+            else listOf("INTERCOM", "NETWORKING", "CCTV", "SMATV")
+        val footerCenters = floatArrayOf(96f, 230f, 364f, 498f)
+        val footerIcon = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(0, 143, 222); style = Paint.Style.STROKE; strokeWidth = 1.8f }
+        footerCenters.forEachIndexed { i, center ->
+            drawInvoiceServiceIcon(canvas, if (arabic) 3 - i else i, center, footerY + 16f, footerIcon)
+            drawInvoiceText(canvas, footerLabels[i], center - 52f, center + 52f, footerY + 39f,
+                paint(textBlue, 7.3f, true), Layout.Alignment.ALIGN_CENTER)
+            if (i < footerCenters.lastIndex) canvas.drawLine(center + 67f, footerY + 8f, center + 67f, footerY + 43f, line)
+        }
 
         doc.finishPage(page)
         }

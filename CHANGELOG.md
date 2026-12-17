@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Use the approved italic AL NAJMA invoice wordmark and arrange company contacts, customer details and invoice metadata in the approved three-section header.
+- Add compact bilingual invoice footers with four service icons and RTL-aware Arabic ordering; replace the English satellite label with SMATV.
+- Restore the cyan-to-blue totals panel with a navy final-total row and keep tax/VAT out of invoice totals.
+- Add a home-toolbar Settings screen with installed version, update status, last-check tracking and release-notes placeholder; keep update checks unavailable until private backend configuration is supplied.
+- Verify the corrected one-item English and Arabic invoice PDFs on the API 37 emulator, and install/update the debug APK on the API 37 emulator and Nothing A069P.
 - Preserve missing inventory purchase/selling prices as SQL NULL and allow optional model and description without changing database version 6.
 - Require a valid per-invoice unit price for invoice items and prevent blank prices from being treated as zero.
 - Paginate exported invoices on A4, repeat the table header and background on each page, keep totals on the final page, and preview all pages.
