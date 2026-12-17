@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Apply the Home header and bottom-navigation status/navigation/cutout insets once using edge-to-edge WindowInsets, keeping Settings accessible below the system status bar.
+- Replace the four invoice footer placeholders with custom networking switch, video intercom, CCTV camera and SMATV dish illustrations; add matching SVG source assets while rendering scalable Canvas vectors in English and Arabic PDFs.
+- Visually inspect the Settings target and one-item English and Arabic PDF footers on the API 37 emulator; install the debug update on Nothing A069P (its display was locked during visual review).
 - Use the approved italic AL NAJMA invoice wordmark and arrange company contacts, customer details and invoice metadata in the approved three-section header.
 - Add compact bilingual invoice footers with four service icons and RTL-aware Arabic ordering; replace the English satellite label with SMATV.
 - Restore the cyan-to-blue totals panel with a navy final-total row and keep tax/VAT out of invoice totals.

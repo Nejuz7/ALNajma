@@ -598,8 +598,22 @@ class MainActivity : ComponentActivity() {
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 16, 16, 22); setBackgroundColor(pageColor) }
         scroll.addView(content)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        root.addView(bottomNavigation(), LinearLayout.LayoutParams(-1, dp(54)))
+        val navigation = bottomNavigation()
+        root.addView(navigation, LinearLayout.LayoutParams(-1, dp(54)))
         setContentView(root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val safe = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            header.setPadding(dp(20) + safe.left, dp(18) + safe.top, dp(20) + safe.right, dp(16))
+            navigation.setPadding(0, 0, 0, safe.bottom)
+            (navigation.layoutParams as? LinearLayout.LayoutParams)?.let {
+                it.height = dp(54) + safe.bottom
+                navigation.layoutParams = it
+            }
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
     }
 
     private fun bottomNavigation(): LinearLayout = LinearLayout(this).apply {
@@ -667,7 +681,10 @@ class MainActivity : ComponentActivity() {
         lastHomeBackPress = 0L
         darkUiActive = true
         WindowInsetsControllerCompat(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
-        WindowCompat.setDecorFitsSystemWindows(window, true)
+        // Draw edge-to-edge and apply system/cutout insets once to the home chrome.
+        // On newer target SDKs decor fitting is enforced by the platform, so the
+        // toolbar must reserve the real status-bar height itself.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(navy) }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
@@ -726,8 +743,23 @@ class MainActivity : ComponentActivity() {
         content.addView(quick, LinearLayout.LayoutParams(-1, -2))
         scroll.addView(content)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        root.addView(bottomNavigation(), LinearLayout.LayoutParams(-1, dp(54)))
+        val homeNavigation = bottomNavigation()
+        root.addView(homeNavigation, LinearLayout.LayoutParams(-1, dp(54)))
         setContentView(root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val safe = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            header.setPadding(dp(20) + safe.left, dp(8) + safe.top, dp(12) + safe.right, dp(8))
+            header.layoutParams = header.layoutParams.apply { height = dp(64) + safe.top }
+            homeNavigation.setPadding(
+                homeNavigation.paddingLeft, homeNavigation.paddingTop,
+                homeNavigation.paddingRight, safe.bottom
+            )
+            homeNavigation.layoutParams = homeNavigation.layoutParams.apply { height = dp(54) + safe.bottom }
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
     }
 
     private fun homeShortcut(icon: String, label: String, onClick: () -> Unit): View = LinearLayout(this).apply {
@@ -1468,39 +1500,87 @@ class MainActivity : ComponentActivity() {
         canvas.restore()
     }
 
-    private fun drawInvoiceServiceIcon(canvas: Canvas, kind: Int, centerX: Float, centerY: Float, paint: Paint) {
+    private fun drawInvoiceServiceIcon(canvas: Canvas, kind: Int, centerX: Float, centerY: Float) {
+        val navyStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(8, 43, 89); style = Paint.Style.STROKE; strokeWidth = 3.2f
+            strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+        }
+        val blueStroke = Paint(navyStroke).apply { color = Color.rgb(0, 120, 201); strokeWidth = 2.3f }
+        val cyanStroke = Paint(navyStroke).apply { color = Color.rgb(0, 174, 231); strokeWidth = 2.4f }
+        val paleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(234, 248, 255); style = Paint.Style.FILL }
+        val blueFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(211, 241, 255); style = Paint.Style.FILL }
+        val cyanFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(0, 174, 231); style = Paint.Style.FILL }
+        val navyFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(8, 43, 89); style = Paint.Style.FILL }
         val path = android.graphics.Path()
+        canvas.save()
+        canvas.translate(centerX, centerY)
+        canvas.scale(0.40f, 0.40f)
         when (kind) {
-            0 -> {
-                canvas.drawRoundRect(centerX - 8f, centerY - 8f, centerX + 8f, centerY + 8f, 2f, 2f, paint)
-                canvas.drawLine(centerX - 4f, centerY - 4f, centerX + 4f, centerY + 4f, paint)
-                canvas.drawCircle(centerX - 5f, centerY - 5f, 1.7f, paint)
-                canvas.drawCircle(centerX + 5f, centerY + 5f, 1.7f, paint)
+            0 -> { // Wall-mounted video intercom: display, camera, speaker and call button.
+                canvas.drawRoundRect(-18f, -29f, 18f, 29f, 5f, 5f, paleFill)
+                canvas.drawRoundRect(-18f, -29f, 18f, 29f, 5f, 5f, navyStroke)
+                canvas.drawRoundRect(-12f, -22f, 12f, 7f, 2.5f, 2.5f, blueFill)
+                canvas.drawRoundRect(-12f, -22f, 12f, 7f, 2.5f, 2.5f, blueStroke)
+                canvas.drawCircle(0f, -15f, 3.4f, navyFill)
+                canvas.drawCircle(0f, -15f, 1.4f, cyanFill)
+                path.reset(); path.moveTo(-8f, 2f); path.quadTo(-6f, -7f, 0f, -7f); path.quadTo(6f, -7f, 8f, 2f)
+                canvas.drawPath(path, blueStroke)
+                canvas.drawLine(-8f, 12f, -4f, 12f, blueStroke); canvas.drawLine(-1f, 12f, 3f, 12f, blueStroke)
+                canvas.drawLine(6f, 12f, 9f, 12f, blueStroke)
+                canvas.drawCircle(0f, 21f, 4.5f, cyanFill); canvas.drawCircle(0f, 21f, 4.5f, navyStroke)
+                canvas.drawLine(-18f, -13f, -22f, -13f, cyanStroke)
             }
-            1 -> {
-                canvas.drawLine(centerX, centerY - 7f, centerX - 7f, centerY + 5f, paint)
-                canvas.drawLine(centerX, centerY - 7f, centerX + 7f, centerY + 5f, paint)
-                canvas.drawLine(centerX - 7f, centerY + 5f, centerX + 7f, centerY + 5f, paint)
-                listOf(0f to -7f, -7f to 5f, 7f to 5f).forEach { (x, y) ->
-                    canvas.drawCircle(centerX + x, centerY + y, 2f, paint)
+            1 -> { // Eight-port managed Ethernet switch with port windows and link LEDs.
+                path.reset(); path.moveTo(-28f, -13f); path.lineTo(-21f, -21f); path.lineTo(27f, -21f)
+                path.lineTo(20f, -13f); path.close(); canvas.drawPath(path, blueFill); canvas.drawPath(path, navyStroke)
+                canvas.drawRoundRect(-28f, -13f, 20f, 19f, 3f, 3f, paleFill)
+                canvas.drawRoundRect(-28f, -13f, 20f, 19f, 3f, 3f, navyStroke)
+                path.reset(); path.moveTo(20f, -13f); path.lineTo(27f, -21f); path.lineTo(27f, 11f); path.lineTo(20f, 19f)
+                path.close(); canvas.drawPath(path, blueFill); canvas.drawPath(path, navyStroke)
+                for (port in 0 until 8) {
+                    val x = -23f + port * 5.1f
+                    canvas.drawRoundRect(x, -7f, x + 3.6f, 3f, 0.8f, 0.8f, navyFill)
+                    canvas.drawLine(x + 0.8f, -4f, x + 2.8f, -4f, cyanStroke)
+                    canvas.drawCircle(x + 1.8f, 10f, 0.9f, if (port % 2 == 0) cyanFill else blueFill)
                 }
+                canvas.drawLine(9f, 10f, 16f, 10f, blueStroke)
+                canvas.drawCircle(11f, -17f, 1.5f, cyanFill); canvas.drawCircle(16f, -17f, 1.5f, navyFill)
+                canvas.drawLine(-3f, 23f, -3f, 27f, blueStroke); canvas.drawLine(-8f, 27f, 2f, 27f, navyStroke)
             }
-            2 -> {
-                path.moveTo(centerX - 8f, centerY - 5f); path.lineTo(centerX + 8f, centerY - 2f)
-                path.lineTo(centerX + 3f, centerY + 4f); path.lineTo(centerX - 5f, centerY + 4f); path.close()
-                canvas.drawPath(path, paint)
-                canvas.drawLine(centerX - 1f, centerY + 4f, centerX - 1f, centerY + 8f, paint)
-                canvas.drawLine(centerX - 5f, centerY + 8f, centerX + 4f, centerY + 8f, paint)
-                canvas.drawCircle(centerX + 5f, centerY, 1.5f, paint)
+            2 -> { // Bullet surveillance camera with lens stack and mounting bracket.
+                path.reset(); path.moveTo(-23f, -12f); path.lineTo(12f, -12f); path.quadTo(19f, -12f, 20f, -5f)
+                path.lineTo(20f, 5f); path.quadTo(19f, 12f, 12f, 12f); path.lineTo(-23f, 12f)
+                path.quadTo(-27f, 12f, -27f, 7f); path.lineTo(-27f, -7f); path.quadTo(-27f, -12f, -23f, -12f)
+                path.close(); canvas.drawPath(path, paleFill); canvas.drawPath(path, navyStroke)
+                canvas.drawRoundRect(-24f, -12f, -17f, 12f, 2f, 2f, blueFill)
+                canvas.drawRoundRect(-24f, -12f, -17f, 12f, 2f, 2f, blueStroke)
+                canvas.drawCircle(-20.5f, 0f, 5.4f, navyFill); canvas.drawCircle(-20.5f, 0f, 3.7f, blueStroke)
+                canvas.drawCircle(-20.5f, 0f, 1.8f, cyanFill)
+                canvas.drawLine(-10f, -5f, 8f, -5f, blueStroke); canvas.drawLine(-10f, 5f, 8f, 5f, blueStroke)
+                canvas.drawLine(-5f, -15f, -5f, -20f, navyStroke); canvas.drawLine(-13f, -20f, 3f, -20f, navyStroke)
+                canvas.drawLine(4f, 12f, 4f, 20f, navyStroke); canvas.drawLine(-4f, 20f, 13f, 20f, navyStroke)
+                canvas.drawCircle(12f, 0f, 1.7f, cyanFill)
             }
-            else -> {
-                path.moveTo(centerX - 7f, centerY + 5f); path.quadTo(centerX - 2f, centerY - 7f, centerX + 8f, centerY - 3f)
-                canvas.drawPath(path, paint)
-                canvas.drawLine(centerX - 3f, centerY + 5f, centerX + 3f, centerY + 8f, paint)
-                canvas.drawLine(centerX - 6f, centerY + 9f, centerX + 6f, centerY + 9f, paint)
-                canvas.drawLine(centerX + 1f, centerY - 1f, centerX + 8f, centerY - 7f, paint)
+            else -> { // Offset-feed satellite dish, LNB, strut and broadcast signal arcs.
+                path.reset(); path.moveTo(-24f, -24f); path.quadTo(-21f, 7f, 5f, 18f)
+                path.quadTo(25f, 4f, 22f, -27f); path.quadTo(5f, -9f, -24f, -24f)
+                path.close(); canvas.drawPath(path, blueFill); canvas.drawPath(path, navyStroke)
+                path.reset(); path.moveTo(-18f, -18f); path.quadTo(-8f, -1f, 10f, 8f)
+                canvas.drawPath(path, blueStroke)
+                path.reset(); path.moveTo(-12f, -20f); path.quadTo(2f, -3f, 15f, -1f)
+                canvas.drawPath(path, cyanStroke)
+                canvas.drawLine(4f, 13f, 19f, 27f, navyStroke)
+                canvas.drawLine(15f, 24f, 23f, 24f, blueStroke)
+                canvas.drawRoundRect(20f, 21f, 28f, 27f, 2f, 2f, cyanFill)
+                canvas.drawRoundRect(20f, 21f, 28f, 27f, 2f, 2f, navyStroke)
+                canvas.drawLine(20f, 24f, 17f, 24f, navyStroke)
+                canvas.drawLine(0f, 18f, -2f, 27f, navyStroke); canvas.drawLine(-9f, 27f, 7f, 27f, navyStroke)
+                canvas.drawArc(-4f, -36f, 21f, -11f, 232f, 106f, false, cyanStroke)
+                canvas.drawArc(-10f, -40f, 28f, -2f, 232f, 106f, false, blueStroke)
+                canvas.drawCircle(19f, -24f, 2f, cyanFill)
             }
         }
+        canvas.restore()
     }
 
     private fun drawInvoiceNetworkBackground(canvas: Canvas, pageWidth: Float, pageHeight: Float) {
@@ -1794,9 +1874,8 @@ class MainActivity : ComponentActivity() {
         val footerLabels = if (arabic) listOf("مركزي", "كاميرات مراقبة", "شبكات", "إنتركم")
             else listOf("INTERCOM", "NETWORKING", "CCTV", "SMATV")
         val footerCenters = floatArrayOf(96f, 230f, 364f, 498f)
-        val footerIcon = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(0, 143, 222); style = Paint.Style.STROKE; strokeWidth = 1.8f }
         footerCenters.forEachIndexed { i, center ->
-            drawInvoiceServiceIcon(canvas, if (arabic) 3 - i else i, center, footerY + 16f, footerIcon)
+            drawInvoiceServiceIcon(canvas, if (arabic) 3 - i else i, center, footerY + 16f)
             drawInvoiceText(canvas, footerLabels[i], center - 52f, center + 52f, footerY + 39f,
                 paint(textBlue, 7.3f, true), Layout.Alignment.ALIGN_CENTER)
             if (i < footerCenters.lastIndex) canvas.drawLine(center + 67f, footerY + 8f, center + 67f, footerY + 43f, line)
