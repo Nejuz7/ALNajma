@@ -1,6 +1,5 @@
 package com.alnajma.app
 
-import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Paint
@@ -48,13 +47,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.ceil
-import android.window.OnBackInvokedCallback
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 
 data class Product(
     val id: Long, val brand: String, val category: String, val name: String,
     val model: String, val resolution: String, val audio: String,
     val night: String, val network: String, val features: String,
-    val wholesale: Double, val retail: Double, val sourceUrl: String
+    val wholesale: Double?, val retail: Double?, val sourceUrl: String
 )
 
 data class InvoiceLine(val product: Product, var qty: Int, var price: Double)
@@ -143,7 +143,7 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
                     put("source_url", o.optString("source"))
                 }
                 if (!found) {
-                    v.put("wholesale", 0.0); v.put("retail", 0.0)
+                    v.putNull("wholesale"); v.putNull("retail")
                     db.insert("products", null, v); added++
                 } else {
                     db.update("products", v, "id=?", arrayOf(id.toString()))
@@ -161,7 +161,8 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
                 put("brand", p.brand); put("category", p.category); put("name", p.name); put("model", p.model)
                 put("resolution", p.resolution); put("audio", p.audio); put("night", p.night)
                 put("network", p.network); put("features", p.features)
-                put("wholesale", p.wholesale); put("retail", p.retail); put("source", p.sourceUrl)
+                put("wholesale", p.wholesale ?: JSONObject.NULL); put("retail", p.retail ?: JSONObject.NULL)
+                put("source", p.sourceUrl)
             })
         }
         return products.toString(2)
@@ -179,10 +180,13 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
                 val category = item.optString("category").trim()
                 val name = item.optString("name").trim()
                 val model = item.optString("model").trim()
-                require(brand.isNotEmpty() && category.isNotEmpty() && name.isNotEmpty() && model.isNotEmpty()) {
-                    "Catalogue row ${i + 1} needs brand, category, name, and model."
+                require(brand.isNotEmpty() && category.isNotEmpty() && name.isNotEmpty()) {
+                    "Catalogue row ${i + 1} needs brand, category, and name."
                 }
-                val cursor = database.rawQuery(
+                val cursor = if (model.isBlank()) database.rawQuery(
+                    "SELECT id FROM products WHERE brand=? AND category=? AND name=? AND model='' LIMIT 1",
+                    arrayOf(brand, category, name)
+                ) else database.rawQuery(
                     "SELECT id FROM products WHERE brand=? AND model=? LIMIT 1", arrayOf(brand, model)
                 )
                 val found = cursor.moveToFirst()
@@ -193,7 +197,8 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
                     put("resolution", item.optString("resolution", "N/A")); put("audio", item.optString("audio", "N/A"))
                     put("night", item.optString("night", "N/A")); put("network", item.optString("network", "N/A"))
                     put("features", item.optString("features", "")); put("source_url", item.optString("source", ""))
-                    put("wholesale", item.optDouble("wholesale", 0.0)); put("retail", item.optDouble("retail", 0.0))
+                    optionalCataloguePrice(item, "wholesale").let { if (it == null) putNull("wholesale") else put("wholesale", it) }
+                    optionalCataloguePrice(item, "retail").let { if (it == null) putNull("retail") else put("retail", it) }
                 }
                 if (found) {
                     database.update("products", values, "id=?", arrayOf(id.toString())); updated++
@@ -211,38 +216,55 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
         while (c.moveToNext()) out.add(readProduct(c))
         c.close(); return out
     }
+    private fun optionalCataloguePrice(item: JSONObject, key: String): Double? {
+        val value = item.opt(key) ?: return null
+        if (value === JSONObject.NULL || value.toString().isBlank()) return null
+        return value.toString().toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }
+    }
     fun find(id: Long): Product? = all().firstOrNull { it.id == id }
     fun add(brand: String, category: String, name: String, model: String, specs: String) {
         val v = ContentValues().apply {
             put("brand", brand); put("category", category); put("name", name); put("model", model)
             put("resolution", specs); put("audio", "Not specified"); put("night", "Not specified")
-            put("network", "Not specified"); put("features", "User added"); put("wholesale", 0.0); put("retail", 0.0)
+            put("network", "Not specified"); put("features", "User added"); putNull("wholesale"); putNull("retail")
             put("source_url", "")
         }
         writableDatabase.insert("products", null, v)
     }
-    fun addCustom(category: String, name: String, description: String, price: Double): Product {
-        val model = "CUSTOM-${System.currentTimeMillis()}"
+    fun addCustom(
+        category: String, name: String, modelNumber: String, description: String,
+        price: Double?, purchasePrice: Double? = null
+    ): Product {
+        val model = modelNumber.trim()
         val v = ContentValues().apply {
             put("brand", "Custom"); put("category", category); put("name", name); put("model", model)
             put("resolution", "N/A"); put("audio", "N/A"); put("night", "N/A")
             put("network", "N/A"); put("features", description)
-            put("wholesale", 0.0); put("retail", price.coerceAtLeast(0.0)); put("source_url", "")
+            if (purchasePrice == null) putNull("wholesale") else put("wholesale", purchasePrice)
+            if (price == null) putNull("retail") else put("retail", price)
+            put("source_url", "")
         }
         val id = writableDatabase.insertOrThrow("products", null, v)
-        return Product(id, "Custom", category, name, model, "N/A", "N/A", "N/A", "N/A", description, 0.0, price, "")
+        return Product(id, "Custom", category, name, model, "N/A", "N/A", "N/A", "N/A", description, purchasePrice, price, "")
     }
-    fun updateCustom(id: Long, category: String, name: String, description: String, price: Double) {
+    fun updateCustom(
+        id: Long, category: String, name: String, modelNumber: String, description: String,
+        price: Double?, purchasePrice: Double? = null
+    ) {
         val v = ContentValues().apply {
-            put("category", category); put("name", name); put("features", description)
-            put("retail", price.coerceAtLeast(0.0))
+            put("category", category); put("name", name); put("model", modelNumber.trim()); put("features", description)
+            if (price == null) putNull("retail") else put("retail", price)
+            if (purchasePrice == null) putNull("wholesale") else put("wholesale", purchasePrice)
         }
-        writableDatabase.update("products", v, "id=? AND brand='Custom' AND model LIKE 'CUSTOM-%'", arrayOf(id.toString()))
+        writableDatabase.update("products", v, "id=? AND brand='Custom'", arrayOf(id.toString()))
     }
     fun deleteCustom(id: Long): Int = writableDatabase.delete(
-        "products", "id=? AND brand='Custom' AND model LIKE 'CUSTOM-%'", arrayOf(id.toString()))
-    fun updatePrice(id: Long, wholesale: Double, retail: Double) {
-        val v = ContentValues().apply { put("wholesale", wholesale); put("retail", retail) }
+        "products", "id=? AND brand='Custom'", arrayOf(id.toString()))
+    fun updatePrice(id: Long, wholesale: Double?, retail: Double?) {
+        val v = ContentValues().apply {
+            if (wholesale == null) putNull("wholesale") else put("wholesale", wholesale)
+            if (retail == null) putNull("retail") else put("retail", retail)
+        }
         writableDatabase.update("products", v, "id=?", arrayOf(id.toString()))
     }
     fun invoiceCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM invoices", null).use { c ->
@@ -379,8 +401,8 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
         c.getString(c.getColumnIndexOrThrow("night")) ?: "",
         c.getString(c.getColumnIndexOrThrow("network")) ?: "",
         c.getString(c.getColumnIndexOrThrow("features")) ?: "",
-        c.getDouble(c.getColumnIndexOrThrow("wholesale")),
-        c.getDouble(c.getColumnIndexOrThrow("retail")),
+        c.getColumnIndex("wholesale").let { if (c.isNull(it)) null else c.getDouble(it) },
+        c.getColumnIndex("retail").let { if (c.isNull(it)) null else c.getDouble(it) },
         c.getString(c.getColumnIndexOrThrow("source_url")) ?: ""
     )
 }
@@ -415,7 +437,7 @@ private class SkylineHeroView(context: Context) : View(context) {
     }
 }
 
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
     private lateinit var db: ProductDb
     private lateinit var content: LinearLayout
     private lateinit var titleView: TextView
@@ -435,7 +457,6 @@ class MainActivity : Activity() {
     private var darkUiActive = false
     private var activeScreen = "Home"
     private var lastHomeBackPress = 0L
-    private var homeBackCallback: OnBackInvokedCallback? = null
     private val importCatalogueRequest = 7401
     private val exportCatalogueRequest = 7402
 
@@ -447,22 +468,12 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33) {
-            homeBackCallback = OnBackInvokedCallback { handleBackPress() }
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, homeBackCallback!!
-            )
-        }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = handleBackPress()
+        })
         startupStartedAt = SystemClock.elapsedRealtime()
         showStartup()
         initializeApp()
-    }
-
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
-        // Keep the same behavior on Android 13+ for apps/devices that dispatch the
-        // legacy callback; the registered OnBackInvoked callback covers predictive back.
-        handleBackPress()
     }
 
     private fun handleBackPress() {
@@ -483,13 +494,6 @@ class MainActivity : Activity() {
             lastHomeBackPress = now
             toast("Press back again to exit")
         }
-    }
-
-    override fun onDestroy() {
-        if (Build.VERSION.SDK_INT >= 33) {
-            homeBackCallback?.let(onBackInvokedDispatcher::unregisterOnBackInvokedCallback)
-        }
-        super.onDestroy()
     }
 
     private fun showStartup() {
@@ -515,8 +519,6 @@ class MainActivity : Activity() {
             isIndeterminate = true
             indeterminateTintList = ColorStateList.valueOf(cyan)
             setPadding(0, 0, 0, 0)
-            minimumHeight = dp(8)
-            maxHeight = dp(8)
         }
         root.addView(track)
         root.addView(progress)
@@ -851,7 +853,7 @@ class MainActivity : Activity() {
                 item.addView(text(p.model, 12f, muted))
                 item.addView(text(listOf(p.resolution,p.audio,p.night,p.network).filter { it != "N/A" && it.isNotBlank() }.joinToString("  •  "), 12f))
                 item.addView(text(p.features, 11f, muted))
-                if (p.brand.equals("Custom", true) && p.model.startsWith("CUSTOM-")) {
+                if (p.brand.equals("Custom", true)) {
                     val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                     actions.addView(button("Edit") { editCustomItemDialog(p) }, LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(4) })
                     actions.addView(button("Delete") { confirmDeleteCustomItem(p) }, LinearLayout.LayoutParams(0, dp(44), 1f).apply { leftMargin = dp(4) })
@@ -891,13 +893,22 @@ class MainActivity : Activity() {
                 }
             })
         }
-        val wholesale = field("Wholesale price (KWD)", if (p.wholesale == 0.0) "" else p.wholesale.toString(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
-        val retail = field("Retail price (KWD)", if (p.retail == 0.0) "" else p.retail.toString(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val wholesale = field("Wholesale price (KWD)", p.wholesale?.toString().orEmpty(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val retail = field("Retail price (KWD)", p.retail?.toString().orEmpty(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
         box.addView(wholesale); box.addView(retail)
         AlertDialog.Builder(this).setTitle("Product details").setView(box)
             .setPositiveButton("Save prices") { _, _ ->
-                db.updatePrice(p.id, wholesale.text.toString().toDoubleOrNull() ?: 0.0, retail.text.toString().toDoubleOrNull() ?: 0.0)
-                toast("Prices saved locally")
+                val wholesaleText = wholesale.text.toString().trim()
+                val retailText = retail.text.toString().trim()
+                val wholesaleValue = wholesaleText.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                val retailValue = retailText.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                if ((wholesaleText.isNotEmpty() && (wholesaleValue == null || wholesaleValue < 0)) ||
+                    (retailText.isNotEmpty() && (retailValue == null || retailValue < 0))) {
+                    toast("Enter valid non-negative prices, or leave them blank")
+                } else {
+                    db.updatePrice(p.id, wholesaleValue, retailValue)
+                    toast("Prices saved locally")
+                }
             }.setNegativeButton("Close", null).show()
     }
 
@@ -916,26 +927,36 @@ class MainActivity : Activity() {
     private fun showCustomItemForm(category: String, product: Product?) {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), 0) }
         val nameField = field("Item name", product?.name.orEmpty())
+        val modelField = field("Model number (optional)", product?.takeUnless { isInternalInvoiceModel(it) }?.model.orEmpty())
         val descriptionField = field("Description", product?.features.orEmpty()).apply {
             setSingleLine(false); minLines = 3; maxLines = 5; gravity = Gravity.TOP or Gravity.START
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         }
-        val priceField = field("Price (KWD)", if (product == null || product.retail == 0.0) "" else product.retail.toString(),
+        val purchasePriceField = field("Purchase price (optional, KWD)", product?.wholesale?.toString().orEmpty(),
+            android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val priceField = field("Selling price (optional, KWD)", product?.retail?.toString().orEmpty(),
             android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val itemType = when (category) { "Accessories" -> "Accessory"; "Satellite" -> "Satellite item"; else -> "Device" }
         box.addView(text("$itemType details", 14f, cyan, true))
-        box.addView(nameField); box.addView(descriptionField); box.addView(priceField)
+        box.addView(nameField); box.addView(modelField); box.addView(descriptionField)
+        box.addView(purchasePriceField); box.addView(priceField)
         AlertDialog.Builder(this).setTitle(if (product == null) "Add inventory item" else "Edit inventory item")
             .setView(box)
             .setPositiveButton(if (product == null) "Save" else "Save changes") { _, _ ->
                 val name = nameField.text.toString().trim()
+                val model = modelField.text.toString().trim()
                 val description = descriptionField.text.toString().trim()
-                val price = priceField.text.toString().toDoubleOrNull()
-                if (name.isBlank() || description.isBlank() || price == null || price < 0.0) {
-                    toast("Enter an item name, description, and valid price")
+                val priceText = priceField.text.toString().trim()
+                val price = priceText.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                val purchaseText = purchasePriceField.text.toString().trim()
+                val purchasePrice = purchaseText.takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                if (name.isBlank() ||
+                    (priceText.isNotEmpty() && (price == null || !price.isFinite() || price < 0.0)) ||
+                    (purchaseText.isNotEmpty() && (purchasePrice == null || !purchasePrice.isFinite() || purchasePrice < 0.0))) {
+                    toast("Enter an item name and valid prices, or leave optional prices blank")
                 } else {
-                    if (product == null) db.addCustom(category, name, description, price)
-                    else db.updateCustom(product.id, category, name, description, price)
+                    if (product == null) db.addCustom(category, name, model, description, price, purchasePrice)
+                    else db.updateCustom(product.id, category, name, model, description, price, purchasePrice)
                     toast(if (product == null) "Item added to inventory" else "Inventory item updated")
                     showInventory()
                 }
@@ -1282,14 +1303,14 @@ class MainActivity : Activity() {
                 val itemName = name.text.toString().trim()
                 val itemDescription = description.text.toString().trim()
                 val itemQuantity = quantity.text.toString().toIntOrNull() ?: 0
-                val itemPrice = price.text.toString().toDoubleOrNull()
-                if (itemName.isBlank() || itemDescription.isBlank() || itemQuantity <= 0 || itemPrice == null || itemPrice < 0.0) {
+                val itemPrice = price.text.toString().trim().toDoubleOrNull()
+                if (itemName.isBlank() || itemQuantity <= 0 || itemPrice == null || !itemPrice.isFinite() || itemPrice < 0.0) {
                     toast("Enter a name, description, quantity, and valid unit price")
                     return@setOnClickListener
                 }
                 val selectedCategory = category.selectedItem?.toString() ?: "Custom Devices"
                 val product = if (saveToInventory.isChecked) {
-                    db.addCustom(selectedCategory, itemName, itemDescription, itemPrice)
+                    db.addCustom(selectedCategory, itemName, "", itemDescription, itemPrice)
                 } else {
                     Product(0, "Custom", "Invoice Item", itemName, "ONE-OFF-${System.currentTimeMillis()}",
                         "N/A", "N/A", "N/A", "N/A", itemDescription, 0.0, itemPrice, "")
@@ -1307,14 +1328,25 @@ class MainActivity : Activity() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(20, 8, 20, 0) }
         box.addView(text(invoiceProductLabel(p), 14f, navy, true))
         val qty = field("Quantity", "1", android.text.InputType.TYPE_CLASS_NUMBER)
-        val price = field("Unit selling price (KWD)", if (p.retail > 0) p.retail.toString() else "", android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val price = field("Unit selling price (KWD)", p.retail?.takeIf { it > 0 }?.toString().orEmpty(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
         box.addView(qty); box.addView(price)
-        AlertDialog.Builder(this).setTitle("Add invoice item").setView(box)
-            .setPositiveButton("Add") { _, _ ->
-                val q = qty.text.toString().toIntOrNull() ?: 1
-                val pr = price.text.toString().toDoubleOrNull() ?: 0.0
-                if (q > 0) { lines.add(InvoiceLine(p, q, pr)); onDone() }
-            }.setNegativeButton("Cancel", null).show()
+        val dialog = AlertDialog.Builder(this).setTitle("Add invoice item").setView(box)
+            .setPositiveButton("Add", null).setNegativeButton("Cancel", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val q = qty.text.toString().toIntOrNull() ?: 0
+                val priceText = price.text.toString().trim()
+                val pr = priceText.toDoubleOrNull()
+                if (q <= 0 || pr == null || !pr.isFinite() || pr < 0.0) {
+                    toast("Enter a valid quantity and unit price before adding this item")
+                } else {
+                    lines.add(InvoiceLine(p, q, pr))
+                    dialog.dismiss()
+                    onDone()
+                }
+            }
+        }
+        dialog.show()
     }
 
     private fun editLineDialog(line: InvoiceLine, onDone: () -> Unit) {
@@ -1322,12 +1354,23 @@ class MainActivity : Activity() {
         val qty = field("Quantity", line.qty.toString(), android.text.InputType.TYPE_CLASS_NUMBER)
         val price = field("Unit price", line.price.toString(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
         box.addView(qty); box.addView(price)
-        AlertDialog.Builder(this).setTitle("Edit invoice item").setView(box)
-            .setPositiveButton("Save") { _, _ ->
-                line.qty = qty.text.toString().toIntOrNull() ?: line.qty
-                line.price = price.text.toString().toDoubleOrNull() ?: line.price
-                onDone()
-            }.setNegativeButton("Cancel", null).show()
+        val dialog = AlertDialog.Builder(this).setTitle("Edit invoice item").setView(box)
+            .setPositiveButton("Save", null).setNegativeButton("Cancel", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val quantity = qty.text.toString().toIntOrNull() ?: 0
+                val unitPrice = price.text.toString().trim().toDoubleOrNull()
+                if (quantity <= 0 || unitPrice == null || !unitPrice.isFinite() || unitPrice < 0.0) {
+                    toast("Enter a valid quantity and unit price")
+                } else {
+                    line.qty = quantity
+                    line.price = unitPrice
+                    dialog.dismiss()
+                    onDone()
+                }
+            }
+        }
+        dialog.show()
     }
 
 
@@ -1349,14 +1392,7 @@ class MainActivity : Activity() {
     }.joinToString("  •  ")
 
     private fun containsArabic(text: String): Boolean = text.any { character ->
-        when (Character.UnicodeBlock.of(character)) {
-            Character.UnicodeBlock.ARABIC,
-            Character.UnicodeBlock.ARABIC_SUPPLEMENT,
-            Character.UnicodeBlock.ARABIC_EXTENDED_A,
-            Character.UnicodeBlock.ARABIC_PRESENTATION_FORMS_A,
-            Character.UnicodeBlock.ARABIC_PRESENTATION_FORMS_B -> true
-            else -> false
-        }
+        Character.UnicodeBlock.of(character)?.toString()?.startsWith("ARABIC") == true
     }
 
     private fun drawInvoiceText(
@@ -1457,7 +1493,10 @@ class MainActivity : Activity() {
 
     private fun exportPdf(saveRecord: Boolean = true, arabic: Boolean = false) {
         if (lines.isEmpty()) { toast("Add at least one product first"); return }
-        if (lines.size > 20) { toast("This invoice layout supports up to 20 visible items. Split larger orders into multiple invoices."); return }
+        if (lines.any { it.qty <= 0 || !it.price.isFinite() || it.price < 0.0 }) {
+            toast("Every invoice item needs a valid quantity and unit price")
+            return
+        }
         val doc = PdfDocument()
         val pageWidth = 595
         // Measure wrapped product names before creating the PDF page so the table,
@@ -1470,12 +1509,11 @@ class MainActivity : Activity() {
         for (i in widths.indices) xs[i + 1] = xs[i] + widths[i]
         val headerH = 27f
         val maxRows = 15
-        val rowCount = maxOf(maxRows, lines.size.coerceAtMost(20))
         val productPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 7.2f
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         }
-        val productRows = lines.take(rowCount).map { item ->
+        val productRows = lines.map { item ->
             val content = invoiceProductLabel(item.product)
             val maxWidth = widths[1] - 12f
             val wrapped = mutableListOf<String>()
@@ -1493,13 +1531,10 @@ class MainActivity : Activity() {
             val lineHeight = productPaint.fontMetrics.let { it.descent - it.ascent }
             wrapped to maxOf(23f, wrapped.size * lineHeight + 10f)
         }
-        val rowHeights = (0 until rowCount).map { index -> productRows.getOrNull(index)?.second ?: 23f }
-        val tableBottom = top + headerH + rowHeights.sum()
-        val totalsTop = tableBottom + 14f
-        val footerY = maxOf(812f, totalsTop + 4 * 20f + 28f)
-        val pageHeight = maxOf(842, kotlin.math.ceil(footerY + 30f).toInt())
-        val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create())
-        val canvas = page.canvas
+        val rowHeights = productRows.map { it.second }
+        // Keep each A4 page within the printable table area. Long item names
+        // consume more of the height budget because their rows are measured above.
+        val pageRanges = paginateInvoiceRows(rowHeights)
         val blue = Color.rgb(0, 145, 224)
         val darkBlue = Color.rgb(5, 25, 52)
         val paleBlue = Color.rgb(223, 244, 255)
@@ -1520,6 +1555,17 @@ class MainActivity : Activity() {
         val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = gridBlue; strokeWidth = 0.8f }
         val thin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(190, 216, 239); strokeWidth = 0.6f }
 
+        pageRanges.forEachIndexed { pageIndex, pageRange ->
+        val pageLines = pageRange.map { lines[it] }
+        val pageRows = pageRange.map { productRows[it] }
+        val pageRowHeights = pageRange.map { rowHeights[it] }
+        val rowCount = if (pageIndex == pageRanges.lastIndex) maxOf(maxRows, pageLines.size) else pageLines.size
+        val tableBottom = top + headerH + pageRowHeights.sum() + (rowCount - pageLines.size) * 23f
+        val totalsTop = tableBottom + 14f
+        val footerY = maxOf(812f, totalsTop + 4 * 20f + 28f)
+        val pageHeight = 842
+        val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIndex + 1).create())
+        val canvas = page.canvas
         canvas.drawColor(Color.WHITE)
         drawInvoiceNetworkBackground(canvas, pageWidth.toFloat(), pageHeight.toFloat())
 
@@ -1528,7 +1574,7 @@ class MainActivity : Activity() {
         val brandBlue = paint(blue, 22f, true)
         canvas.drawText("AL ", 36f, 48f, brandNavy)
         canvas.drawText("NAJMA", 36f + brandNavy.measureText("AL "), 48f, brandBlue)
-        val subtitle = if (arabic) "أنظمة الشبكات والأمن" else "NETWORKING & SECURITY SYSTEMS"
+        val subtitle = if (arabic) "أنظمة الشبكات والأمن والأقمار الصناعية" else "NETWORKING, SECURITY & SATELLITE SOLUTIONS"
         val subtitlePaint = paint(darkBlue, 7.2f, true)
         if (arabic) {
             drawInvoiceText(canvas, subtitle, 36f, 360f, 67f, subtitlePaint, Layout.Alignment.ALIGN_OPPOSITE)
@@ -1541,43 +1587,41 @@ class MainActivity : Activity() {
         }
         val contactName = paint(textBlue, 8.2f, true)
         val contactPhone = paint(textBlue, 7.5f)
-        val contactRight = 559f
         val firstContact = if (arabic) "نجيب" else "Nejeeb"
         val secondContact = if (arabic) "مشهوك" else "Mahshook"
-        drawInvoiceText(canvas, firstContact, 455f, contactRight, 37f, contactName, Layout.Alignment.ALIGN_OPPOSITE)
-        canvas.drawText("+965 66995128", contactRight - contactPhone.measureText("+965 66995128"), 48f, contactPhone)
-        drawInvoiceText(canvas, secondContact, 455f, contactRight, 65f, contactName, Layout.Alignment.ALIGN_OPPOSITE)
-        canvas.drawText("+965 66679720", contactRight - contactPhone.measureText("+965 66679720"), 76f, contactPhone)
         canvas.drawLine(28f, 91f, 567f, 91f, line)
 
-        // Customer details on the left and invoice metadata on the right.
+        // Compact three-column details: contacts, invoice metadata, customer.
         val label = paint(textBlue, 9f)
         val value = paint(textBlue, 10f, true)
-        canvas.drawLine(372f, 105f, 372f, 171f, line)
-        drawInvoiceText(canvas, if (arabic) "العميل:" else "Customer:", 38f, 38f + label.measureText(if (arabic) "Customer:" else "Customer:"), 121f, label)
-        drawInvoiceText(canvas, customer.ifBlank { "—" }.take(36), 84f, 360f, 121f, value)
+        canvas.drawLine(207f, 104f, 207f, 171f, line)
+        canvas.drawLine(385f, 104f, 385f, 171f, line)
+        drawInvoiceText(canvas, firstContact, 38f, 197f, 119f, contactName)
+        canvas.drawText("+965 66995128", 38f, 132f, contactPhone)
+        drawInvoiceText(canvas, secondContact, 38f, 197f, 151f, contactName)
+        canvas.drawText("+965 66679720", 38f, 164f, contactPhone)
+
+        val invoiceNo = currentInvoiceNo.ifBlank { "AN-${System.currentTimeMillis().toString().takeLast(6)}" }
+        drawInvoiceText(canvas, if (arabic) "رقم الفاتورة" else "INVOICE NO.", 218f, 374f, 119f, label)
+        canvas.drawText(invoiceNo, 218f, 134f, value)
+        drawInvoiceText(canvas, if (arabic) "التاريخ" else "DATE", 218f, 374f, 151f, label)
+        canvas.drawText(invoiceDate, 218f, 166f, value)
+
+        drawInvoiceText(canvas, if (arabic) "العميل:" else "CUSTOMER", 396f, 559f, 119f, label)
+        drawInvoiceText(canvas, customer.ifBlank { "—" }.take(34), 396f, 559f, 134f, value)
         if (customerPhone.isNotBlank()) {
-            val phoneLabel = if (arabic) "الهاتف:" else "Phone:"
-            drawInvoiceText(canvas, phoneLabel, 38f, if (arabic) 82f else 72f, 143f, label)
-            drawInvoiceText(canvas, customerPhone.take(28), 72f, 360f, 143f, p)
+            drawInvoiceText(canvas, if (arabic) "الهاتف:" else "Phone:", 396f, 440f, 151f, label)
+            drawInvoiceText(canvas, customerPhone.take(24), 440f, 559f, 151f, p)
         }
         if (customerAddress.isNotBlank()) {
-            val addressLabel = if (arabic) "العنوان:" else "Address:"
-            drawInvoiceText(canvas, addressLabel, 38f, if (arabic) 82f else 78f, 165f, label)
-            drawInvoiceText(canvas, customerAddress.take(40), 78f, 360f, 165f, p)
+            drawInvoiceText(canvas, if (arabic) "العنوان:" else "Address:", 396f, 452f, 166f, label)
+            drawInvoiceText(canvas, customerAddress.take(20), 452f, 559f, 166f, p)
         }
-
-        // Invoice number and date remain in the right-hand information column.
-        val invoiceNo = currentInvoiceNo.ifBlank { "AN-${System.currentTimeMillis().toString().takeLast(6)}" }
-        drawInvoiceText(canvas, if (arabic) "رقم الفاتورة" else "INVOICE NO.", 390f, 559f, 121f, label)
-        canvas.drawText(invoiceNo, 390f, 138f, value)
-        drawInvoiceText(canvas, if (arabic) "التاريخ" else "DATE", 390f, 559f, 154f, label)
-        canvas.drawText(invoiceDate, 390f, 170f, value)
 
         // Product table: five columns with the available width redistributed.
         canvas.drawRect(left, top, xs.last(), top + headerH, paint(darkBlue, 9f, true).apply { style = Paint.Style.FILL })
         val headers = if (arabic) listOf("#", "المنتج", "الكمية", "السعر (د.ك)", "الإجمالي (د.ك)")
-            else listOf("#", "Product", "Qty", "Price (KWD)", "Total (KWD)")
+            else listOf("#", "Item", "Qty", "Unit Price (KD)", "Total (KD)")
         headers.forEachIndexed { i, h ->
             drawInvoiceText(canvas, h, xs[i], xs[i + 1], top + 18f, white, Layout.Alignment.ALIGN_CENTER)
         }
@@ -1585,7 +1629,7 @@ class MainActivity : Activity() {
         var rowTop = top + headerH
         for (r in 0 until rowCount) {
             val y1 = rowTop
-            val y2 = y1 + rowHeights[r]
+            val y2 = y1 + pageRowHeights.getOrElse(r) { 23f }
             if (r % 2 == 1) canvas.drawRect(left, y1, xs.last(), y2, paint(lightBlue, 1f).apply { style = Paint.Style.FILL })
             rowTop = y2
         }
@@ -1594,14 +1638,14 @@ class MainActivity : Activity() {
         drawInvoiceLogoWatermark(canvas, pageWidth.toFloat())
         // Row data.
         var currentRowTop = top + headerH
-        lines.take(rowCount).forEachIndexed { i, item ->
-            val rowHeight = rowHeights[i]
+        pageLines.forEachIndexed { i, item ->
+            val rowHeight = pageRowHeights[i]
             val metrics = productPaint.fontMetrics
-            val textBlockHeight = productRows[i].first.size * (metrics.descent - metrics.ascent)
+            val textBlockHeight = pageRows[i].first.size * (metrics.descent - metrics.ascent)
             val firstBaseline = currentRowTop + (rowHeight - textBlockHeight) / 2f - metrics.ascent
             val baseline = currentRowTop + rowHeight / 2f + (p.descent() - p.ascent()) / 2f
-            drawInvoiceText(canvas, "${i + 1}", xs[0], xs[1], baseline, p, Layout.Alignment.ALIGN_CENTER)
-            productRows[i].first.forEachIndexed { lineIndex, rowText ->
+            drawInvoiceText(canvas, "${pageRange.first + i + 1}", xs[0], xs[1], baseline, p, Layout.Alignment.ALIGN_CENTER)
+            pageRows[i].first.forEachIndexed { lineIndex, rowText ->
                 drawInvoiceText(canvas, rowText, xs[1] + 6f, xs[2] - 6f,
                     firstBaseline + lineIndex * (metrics.descent - metrics.ascent), productPaint)
             }
@@ -1616,13 +1660,14 @@ class MainActivity : Activity() {
         canvas.drawLine(left, top + headerH, xs.last(), top + headerH, line)
         var gridY = top + headerH
         for (r in 1..rowCount) {
-            gridY += rowHeights[r - 1]
+            gridY += pageRowHeights.getOrElse(r - 1) { 23f }
             val yy = gridY
             canvas.drawLine(left, yy, xs.last(), yy, thin)
         }
         canvas.drawLine(left, tableBottom, xs.last(), tableBottom, line)
 
-        // Notes on lower left and totals on lower right.
+        if (pageIndex == pageRanges.lastIndex) {
+        // Notes on lower left and totals on lower right, on the final page only.
         val subtotal = lines.sumOf { it.qty * it.price }
         val discountAmount = subtotal * discountPercent / 100.0
         val afterDiscount = subtotal - discountAmount
@@ -1647,7 +1692,7 @@ class MainActivity : Activity() {
             "Subtotal" to money(subtotal),
             "Discount (${money(discountPercent)}%)" to money(discountAmount),
             "Service Charges" to money(serviceCharge),
-            "Grand Total" to "${currency} ${money(grandTotal)}"
+            "Total Amount" to "${currency} ${money(grandTotal)}"
         )
         totalRows.forEachIndexed { i, pair ->
             val yy = totalsTop + i * rh
@@ -1662,13 +1707,15 @@ class MainActivity : Activity() {
             val amountWidth = amountPaint.measureText(pair.second)
             canvas.drawText(pair.second, tx + tw - amountWidth - 7f, yy + 13.5f, amountPaint)
         }
+        }
 
         canvas.drawLine(28f, footerY, 567f, footerY, thin)
-        val footer = if (arabic) "AL NAJMA  •  AL JAHRA  •  حلول الشبكات والأمن" else
-            "AL NAJMA  •  AL JAHRA  •  NETWORKING & SECURITY SOLUTIONS"
+        val footer = if (arabic) "إنتركم • شبكات • كاميرات مراقبة • أنظمة الأقمار الصناعية" else
+            "INTERCOM • NETWORKING • CCTV • SATELLITE SYSTEMS"
         drawInvoiceText(canvas, footer, 42f, 553f, footerY + 14f, small)
 
         doc.finishPage(page)
+        }
         val dir = File(cacheDir, "shared").apply { mkdirs() }
         val file = File(dir, "AL_Najma_Invoice_${System.currentTimeMillis()}${if (arabic) "_ar" else ""}.pdf")
         try {
@@ -1694,24 +1741,33 @@ class MainActivity : Activity() {
         try {
             val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             val renderer = PdfRenderer(descriptor)
-            val page = renderer.openPage(0)
-            val scale = 2
-            val preview = android.graphics.Bitmap.createBitmap(
-                page.width * scale, page.height * scale, android.graphics.Bitmap.Config.ARGB_8888
-            )
-            page.render(preview, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            page.close()
+            val pages = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val previewBitmaps = mutableListOf<android.graphics.Bitmap>()
+            for (pageIndex in 0 until renderer.pageCount) {
+                val page = renderer.openPage(pageIndex)
+                val scale = 2
+                val preview = android.graphics.Bitmap.createBitmap(
+                    page.width * scale, page.height * scale, android.graphics.Bitmap.Config.ARGB_8888
+                )
+                previewBitmaps += preview
+                page.render(preview, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                page.close()
+                val image = ImageView(this).apply {
+                    setImageBitmap(preview)
+                    adjustViewBounds = true
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }
+                pages.addView(image, LinearLayout.LayoutParams(-1, -2))
+                if (pageIndex < renderer.pageCount - 1) {
+                    pages.addView(View(this), LinearLayout.LayoutParams(-1, dp(12)))
+                }
+            }
             renderer.close()
             descriptor.close()
 
-            val image = ImageView(this).apply {
-                setImageBitmap(preview)
-                adjustViewBounds = true
-                scaleType = ImageView.ScaleType.FIT_CENTER
-            }
             val scroll = ScrollView(this).apply {
                 setPadding(dp(8), dp(8), dp(8), dp(8))
-                addView(image, FrameLayout.LayoutParams(-1, -2))
+                addView(pages, FrameLayout.LayoutParams(-1, -2))
             }
             val dialog = AlertDialog.Builder(this)
                 .setTitle(if (arabic) "معاينة الفاتورة" else "Invoice preview")
@@ -1720,8 +1776,10 @@ class MainActivity : Activity() {
                 .setNegativeButton("Close", null)
                 .create()
             dialog.setOnDismissListener {
-                image.setImageDrawable(null)
-                preview.recycle()
+                for (childIndex in 0 until pages.childCount) {
+                    (pages.getChildAt(childIndex) as? ImageView)?.setImageDrawable(null)
+                }
+                previewBitmaps.forEach { it.recycle() }
             }
             dialog.show()
         } catch (e: Exception) {
