@@ -1,0 +1,1825 @@
+package com.alnajma.app
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Path
+import android.content.res.ColorStateList
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.View
+import android.view.inputmethod.InputMethodManager
+import android.content.Context
+import android.content.Intent
+import android.content.ContentValues
+import android.widget.*
+import android.text.Editable
+import android.text.TextWatcher
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextDirectionHeuristics
+import android.text.TextPaint
+import android.text.style.ForegroundColorSpan
+import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.ceil
+import android.window.OnBackInvokedCallback
+
+data class Product(
+    val id: Long, val brand: String, val category: String, val name: String,
+    val model: String, val resolution: String, val audio: String,
+    val night: String, val network: String, val features: String,
+    val wholesale: Double, val retail: Double, val sourceUrl: String
+)
+
+data class InvoiceLine(val product: Product, var qty: Int, var price: Double)
+data class SavedInvoice(
+    val id: Long, val invoiceNo: String, val customer: String, val date: String,
+    val customerPhone: String, val address: String, val discountPercent: Double,
+    val serviceCharge: Double, val currency: String, val total: Double, val pdfPath: String,
+    val items: List<InvoiceLine>
+)
+
+// This is the SQLite schema version; it is independent of Gradle's app versionCode.
+private const val ALNAJMA_DATABASE_VERSION = 6
+
+class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "alnajma.db", null, ALNAJMA_DATABASE_VERSION) {
+    override fun onCreate(db: android.database.sqlite.SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE products(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, brand TEXT, category TEXT, name TEXT, model TEXT,
+            resolution TEXT, audio TEXT, night TEXT, network TEXT, features TEXT,
+            wholesale REAL DEFAULT 0, retail REAL DEFAULT 0, source_url TEXT DEFAULT '')""")
+        createHistoryTables(db)
+    }
+    private fun createHistoryTables(db: android.database.sqlite.SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS invoices(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, customer TEXT, invoice_date TEXT,
+            phone1 TEXT, phone2 TEXT, total REAL, currency TEXT, created_at INTEGER,
+            invoice_no TEXT DEFAULT '', customer_phone TEXT DEFAULT '', address TEXT DEFAULT '',
+            discount_percent REAL DEFAULT 0, service_charge REAL DEFAULT 0, pdf_path TEXT DEFAULT '')""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS invoice_items(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, invoice_id INTEGER, product_name TEXT,
+            model TEXT, quantity INTEGER, unit_price REAL, line_total REAL,
+            brand TEXT DEFAULT '', category TEXT DEFAULT '')""")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_invoice_customer ON invoices(customer)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_invoice_items_invoice ON invoice_items(invoice_id)")
+    }
+    override fun onUpgrade(db: android.database.sqlite.SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) createHistoryTables(db)
+        if (oldVersion < 3) ensureColumn(db, "products", "source_url", "TEXT DEFAULT ''")
+        if (oldVersion < 4) {
+            ensureColumn(db, "invoices", "invoice_no", "TEXT DEFAULT ''")
+            ensureColumn(db, "invoices", "customer_phone", "TEXT DEFAULT ''")
+            ensureColumn(db, "invoices", "address", "TEXT DEFAULT ''")
+            ensureColumn(db, "invoices", "discount_percent", "REAL DEFAULT 0")
+            ensureColumn(db, "invoices", "service_charge", "REAL DEFAULT 0")
+        }
+        if (oldVersion < 5) {
+            ensureColumn(db, "invoice_items", "brand", "TEXT DEFAULT ''")
+            ensureColumn(db, "invoice_items", "category", "TEXT DEFAULT ''")
+        }
+        if (oldVersion < 6) ensureColumn(db, "invoices", "pdf_path", "TEXT DEFAULT ''")
+    }
+    private fun ensureColumn(db: android.database.sqlite.SQLiteDatabase, table: String, column: String, definition: String) {
+        val cursor = db.rawQuery("PRAGMA table_info($table)", null)
+        val exists = cursor.use { c ->
+            var found = false
+            while (c.moveToNext()) if (c.getString(c.getColumnIndexOrThrow("name")) == column) found = true
+            found
+        }
+        if (!exists) db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition")
+    }
+    fun count(): Int {
+        val c = readableDatabase.rawQuery("SELECT COUNT(*) FROM products", null)
+        c.moveToFirst(); val n = c.getInt(0); c.close(); return n
+    }
+    // Catalogue refresh updates manufacturer specifications but deliberately preserves local prices.
+    fun importDemo(ctx: Context): String {
+        val arr = JSONArray(ctx.assets.open("catalogue_demo.json").bufferedReader().use { it.readText() })
+        val db = writableDatabase
+        var added = 0
+        var updated = 0
+        db.beginTransaction()
+        try {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val brand = o.optString("brand")
+                val model = o.optString("model")
+                val exists = db.rawQuery("SELECT id FROM products WHERE brand=? AND model=?", arrayOf(brand, model))
+                val found = exists.moveToFirst()
+                val id = if (found) exists.getLong(0) else -1L
+                exists.close()
+                val v = ContentValues().apply {
+                    put("brand", brand); put("category", o.optString("category"))
+                    put("name", o.optString("name")); put("model", model)
+                    put("resolution", o.optString("resolution")); put("audio", o.optString("audio"))
+                    put("night", o.optString("night")); put("network", o.optString("network"))
+                    put("features", o.optString("features"))
+                    put("source_url", o.optString("source"))
+                }
+                if (!found) {
+                    v.put("wholesale", 0.0); v.put("retail", 0.0)
+                    db.insert("products", null, v); added++
+                } else {
+                    db.update("products", v, "id=?", arrayOf(id.toString()))
+                    updated++
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        return "$added new products imported; $updated existing products refreshed. Your prices were preserved."
+    }
+    fun exportCatalogueJson(): String {
+        val products = JSONArray()
+        all().forEach { p ->
+            products.put(JSONObject().apply {
+                put("brand", p.brand); put("category", p.category); put("name", p.name); put("model", p.model)
+                put("resolution", p.resolution); put("audio", p.audio); put("night", p.night)
+                put("network", p.network); put("features", p.features)
+                put("wholesale", p.wholesale); put("retail", p.retail); put("source", p.sourceUrl)
+            })
+        }
+        return products.toString(2)
+    }
+    fun importCatalogueJson(json: String): Pair<Int, Int> {
+        val products = JSONArray(json)
+        val database = writableDatabase
+        var added = 0
+        var updated = 0
+        database.beginTransaction()
+        try {
+            for (i in 0 until products.length()) {
+                val item = products.getJSONObject(i)
+                val brand = item.optString("brand").trim()
+                val category = item.optString("category").trim()
+                val name = item.optString("name").trim()
+                val model = item.optString("model").trim()
+                require(brand.isNotEmpty() && category.isNotEmpty() && name.isNotEmpty() && model.isNotEmpty()) {
+                    "Catalogue row ${i + 1} needs brand, category, name, and model."
+                }
+                val cursor = database.rawQuery(
+                    "SELECT id FROM products WHERE brand=? AND model=? LIMIT 1", arrayOf(brand, model)
+                )
+                val found = cursor.moveToFirst()
+                val id = if (found) cursor.getLong(0) else -1L
+                cursor.close()
+                val values = ContentValues().apply {
+                    put("brand", brand); put("category", category); put("name", name); put("model", model)
+                    put("resolution", item.optString("resolution", "N/A")); put("audio", item.optString("audio", "N/A"))
+                    put("night", item.optString("night", "N/A")); put("network", item.optString("network", "N/A"))
+                    put("features", item.optString("features", "")); put("source_url", item.optString("source", ""))
+                    put("wholesale", item.optDouble("wholesale", 0.0)); put("retail", item.optDouble("retail", 0.0))
+                }
+                if (found) {
+                    database.update("products", values, "id=?", arrayOf(id.toString())); updated++
+                } else {
+                    database.insertOrThrow("products", null, values); added++
+                }
+            }
+            database.setTransactionSuccessful()
+        } finally { database.endTransaction() }
+        return added to updated
+    }
+    fun all(): List<Product> {
+        val out = mutableListOf<Product>()
+        val c = readableDatabase.rawQuery("SELECT * FROM products ORDER BY brand, category, model", null)
+        while (c.moveToNext()) out.add(readProduct(c))
+        c.close(); return out
+    }
+    fun find(id: Long): Product? = all().firstOrNull { it.id == id }
+    fun add(brand: String, category: String, name: String, model: String, specs: String) {
+        val v = ContentValues().apply {
+            put("brand", brand); put("category", category); put("name", name); put("model", model)
+            put("resolution", specs); put("audio", "Not specified"); put("night", "Not specified")
+            put("network", "Not specified"); put("features", "User added"); put("wholesale", 0.0); put("retail", 0.0)
+            put("source_url", "")
+        }
+        writableDatabase.insert("products", null, v)
+    }
+    fun addCustom(category: String, name: String, description: String, price: Double): Product {
+        val model = "CUSTOM-${System.currentTimeMillis()}"
+        val v = ContentValues().apply {
+            put("brand", "Custom"); put("category", category); put("name", name); put("model", model)
+            put("resolution", "N/A"); put("audio", "N/A"); put("night", "N/A")
+            put("network", "N/A"); put("features", description)
+            put("wholesale", 0.0); put("retail", price.coerceAtLeast(0.0)); put("source_url", "")
+        }
+        val id = writableDatabase.insertOrThrow("products", null, v)
+        return Product(id, "Custom", category, name, model, "N/A", "N/A", "N/A", "N/A", description, 0.0, price, "")
+    }
+    fun updateCustom(id: Long, category: String, name: String, description: String, price: Double) {
+        val v = ContentValues().apply {
+            put("category", category); put("name", name); put("features", description)
+            put("retail", price.coerceAtLeast(0.0))
+        }
+        writableDatabase.update("products", v, "id=? AND brand='Custom' AND model LIKE 'CUSTOM-%'", arrayOf(id.toString()))
+    }
+    fun deleteCustom(id: Long): Int = writableDatabase.delete(
+        "products", "id=? AND brand='Custom' AND model LIKE 'CUSTOM-%'", arrayOf(id.toString()))
+    fun updatePrice(id: Long, wholesale: Double, retail: Double) {
+        val v = ContentValues().apply { put("wholesale", wholesale); put("retail", retail) }
+        writableDatabase.update("products", v, "id=?", arrayOf(id.toString()))
+    }
+    fun invoiceCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM invoices", null).use { c ->
+        c.moveToFirst(); c.getInt(0)
+    }
+    fun totalSales(): Double = readableDatabase.rawQuery("SELECT COALESCE(SUM(total),0) FROM invoices", null).use { c ->
+        c.moveToFirst(); c.getDouble(0)
+    }
+    private fun invoiceTotal(items: List<InvoiceLine>, serviceCharge: Double, discountPercent: Double): Double {
+        val subtotal = items.sumOf { it.qty * it.price }
+        return subtotal * (1.0 - discountPercent.coerceIn(0.0, 100.0) / 100.0) + serviceCharge.coerceAtLeast(0.0)
+    }
+    private fun invoiceValues(invoiceNo: String, customer: String, date: String, customerPhone: String,
+                             address: String, phone1: String, phone2: String, currency: String,
+                             items: List<InvoiceLine>, serviceCharge: Double, discountPercent: Double,
+                             pdfPath: String) = ContentValues().apply {
+        put("invoice_no", invoiceNo); put("customer", customer); put("invoice_date", date)
+        put("customer_phone", customerPhone); put("address", address)
+        put("phone1", phone1); put("phone2", phone2)
+        put("total", invoiceTotal(items, serviceCharge, discountPercent)); put("currency", currency)
+        put("service_charge", serviceCharge.coerceAtLeast(0.0))
+        put("discount_percent", discountPercent.coerceIn(0.0, 100.0))
+        put("pdf_path", pdfPath)
+        put("created_at", System.currentTimeMillis())
+    }
+    private fun insertInvoiceItems(db: android.database.sqlite.SQLiteDatabase, invoiceId: Long, items: List<InvoiceLine>) {
+        items.forEach { line ->
+            val item = ContentValues().apply {
+                put("invoice_id", invoiceId); put("product_name", line.product.name)
+                put("model", line.product.model); put("brand", line.product.brand)
+                put("category", line.product.category); put("quantity", line.qty)
+                put("unit_price", line.price); put("line_total", line.qty * line.price)
+            }
+            db.insertOrThrow("invoice_items", null, item)
+        }
+    }
+    fun saveInvoice(invoiceNo: String, customer: String, date: String, customerPhone: String,
+                    address: String, phone1: String, phone2: String, currency: String,
+                    items: List<InvoiceLine>, serviceCharge: Double, discountPercent: Double, pdfPath: String): Long {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val invoiceId = db.insertOrThrow("invoices", null, invoiceValues(
+                invoiceNo, customer, date, customerPhone, address, phone1, phone2, currency, items, serviceCharge, discountPercent, pdfPath
+            ))
+            insertInvoiceItems(db, invoiceId, items)
+            db.setTransactionSuccessful()
+            return invoiceId
+        } finally { db.endTransaction() }
+    }
+    fun updateInvoice(id: Long, invoiceNo: String, customer: String, date: String, customerPhone: String,
+                      address: String, phone1: String, phone2: String, currency: String,
+                      items: List<InvoiceLine>, serviceCharge: Double, discountPercent: Double, pdfPath: String) {
+        val db = writableDatabase
+        val oldPath = db.rawQuery("SELECT pdf_path FROM invoices WHERE id=?", arrayOf(id.toString())).use { c ->
+            if (c.moveToFirst()) c.getString(0).orEmpty() else ""
+        }
+        db.beginTransaction()
+        try {
+            db.update("invoices", invoiceValues(invoiceNo, customer, date, customerPhone, address,
+                phone1, phone2, currency, items, serviceCharge, discountPercent, pdfPath), "id=?", arrayOf(id.toString()))
+            db.delete("invoice_items", "invoice_id=?", arrayOf(id.toString()))
+            insertInvoiceItems(db, id, items)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        if (oldPath.isNotBlank() && oldPath != pdfPath) File(oldPath).delete()
+    }
+    fun deleteInvoice(id: Long) {
+        val db = writableDatabase
+        val pdfPath = db.rawQuery("SELECT pdf_path FROM invoices WHERE id=?", arrayOf(id.toString())).use { c ->
+            if (c.moveToFirst()) c.getString(0).orEmpty() else ""
+        }
+        db.beginTransaction()
+        try {
+            db.delete("invoice_items", "invoice_id=?", arrayOf(id.toString()))
+            db.delete("invoices", "id=?", arrayOf(id.toString()))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        if (pdfPath.isNotBlank()) File(pdfPath).delete()
+    }
+    fun invoices(customerName: String = ""): List<SavedInvoice> {
+        val database = readableDatabase
+        val out = mutableListOf<SavedInvoice>()
+        val cursor = if (customerName.isBlank()) {
+            database.rawQuery("SELECT * FROM invoices ORDER BY created_at DESC, id DESC", null)
+        } else {
+            database.rawQuery("SELECT * FROM invoices WHERE customer LIKE ? ORDER BY created_at DESC, id DESC",
+                arrayOf("%$customerName%"))
+        }
+        val products = all().associateBy { "${it.brand}|${it.model}" }
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(c.getColumnIndexOrThrow("id"))
+                val lines = mutableListOf<InvoiceLine>()
+                database.rawQuery("SELECT * FROM invoice_items WHERE invoice_id=? ORDER BY id", arrayOf(id.toString())).use { rows ->
+                    while (rows.moveToNext()) {
+                        val brand = rows.getString(rows.getColumnIndexOrThrow("brand")) ?: ""
+                        val category = rows.getString(rows.getColumnIndexOrThrow("category")) ?: ""
+                        val name = rows.getString(rows.getColumnIndexOrThrow("product_name")) ?: "Item"
+                        val model = rows.getString(rows.getColumnIndexOrThrow("model")) ?: ""
+                        val product = products["$brand|$model"] ?: Product(
+                            0, brand, category, name, model, "N/A", "N/A", "N/A", "N/A", "", 0.0, 0.0, ""
+                        )
+                        lines.add(InvoiceLine(product,
+                            rows.getInt(rows.getColumnIndexOrThrow("quantity")),
+                            rows.getDouble(rows.getColumnIndexOrThrow("unit_price"))))
+                    }
+                }
+                val invoiceNo = c.getString(c.getColumnIndexOrThrow("invoice_no")).orEmpty().ifBlank { "AN-$id" }
+                out.add(SavedInvoice(
+                    id, invoiceNo,
+                    c.getString(c.getColumnIndexOrThrow("customer")).orEmpty(),
+                    c.getString(c.getColumnIndexOrThrow("invoice_date")).orEmpty(),
+                    c.getString(c.getColumnIndexOrThrow("customer_phone")).orEmpty(),
+                    c.getString(c.getColumnIndexOrThrow("address")).orEmpty(),
+                    c.getDouble(c.getColumnIndexOrThrow("discount_percent")),
+                    c.getDouble(c.getColumnIndexOrThrow("service_charge")),
+                    c.getString(c.getColumnIndexOrThrow("currency")).orEmpty(),
+                    c.getDouble(c.getColumnIndexOrThrow("total")),
+                    c.getString(c.getColumnIndexOrThrow("pdf_path")).orEmpty(), lines
+                ))
+            }
+        }
+        return out
+    }
+    private fun readProduct(c: android.database.Cursor) = Product(
+        c.getLong(c.getColumnIndexOrThrow("id")),
+        c.getString(c.getColumnIndexOrThrow("brand")) ?: "",
+        c.getString(c.getColumnIndexOrThrow("category")) ?: "",
+        c.getString(c.getColumnIndexOrThrow("name")) ?: "",
+        c.getString(c.getColumnIndexOrThrow("model")) ?: "",
+        c.getString(c.getColumnIndexOrThrow("resolution")) ?: "",
+        c.getString(c.getColumnIndexOrThrow("audio")) ?: "",
+        c.getString(c.getColumnIndexOrThrow("night")) ?: "",
+        c.getString(c.getColumnIndexOrThrow("network")) ?: "",
+        c.getString(c.getColumnIndexOrThrow("features")) ?: "",
+        c.getDouble(c.getColumnIndexOrThrow("wholesale")),
+        c.getDouble(c.getColumnIndexOrThrow("retail")),
+        c.getString(c.getColumnIndexOrThrow("source_url")) ?: ""
+    )
+}
+
+
+private class SkylineHeroView(context: Context) : View(context) {
+    private val buildings = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(4, 35, 69) }
+    private val windows = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(10, 76, 128); alpha = 155 }
+    private val light = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0, 190, 245); style = Paint.Style.STROKE; strokeWidth = 3f
+    }
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val blocks = listOf(0.38f to 0.37f, 0.47f to 0.62f, 0.55f to 0.44f,
+            0.64f to 0.78f, 0.73f to 0.50f, 0.81f to 0.69f, 0.90f to 0.38f, 0.96f to 0.56f)
+        blocks.forEach { (x, heightPart) ->
+            val left = x * w
+            val top = h * (1f - heightPart)
+            val right = (left + w * 0.055f).coerceAtMost(w)
+            canvas.drawRect(left, top, right, h, buildings)
+            var wy = top + h * 0.045f
+            while (wy < h - h * 0.045f) {
+                canvas.drawRect(left + w * 0.014f, wy, left + w * 0.026f, wy + h * 0.022f, windows)
+                canvas.drawRect(left + w * 0.034f, wy, left + w * 0.046f, wy + h * 0.022f, windows)
+                wy += h * 0.075f
+            }
+        }
+        val wave = Path().apply { moveTo(0f, h * 0.89f); quadTo(w * 0.50f, h * 0.98f, w, h * 0.66f) }
+        canvas.drawPath(wave, light)
+    }
+}
+
+class MainActivity : Activity() {
+    private lateinit var db: ProductDb
+    private lateinit var content: LinearLayout
+    private lateinit var titleView: TextView
+    private val lines = mutableListOf<InvoiceLine>()
+    private var currency = "KWD"
+    private var customer = ""
+    private var invoiceDate = SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date())
+    private var phone1 = "+96566995128"
+    private var phone2 = "+96566679720"
+    private var customerPhone = ""
+    private var customerAddress = ""
+    private var currentInvoiceNo = ""
+    private var editingInvoiceId: Long? = null
+    private var discountPercent = 0.0
+    private var serviceCharge = 0.0
+    private var startupStartedAt = 0L
+    private var darkUiActive = false
+    private var activeScreen = "Home"
+    private var lastHomeBackPress = 0L
+    private var homeBackCallback: OnBackInvokedCallback? = null
+    private val importCatalogueRequest = 7401
+    private val exportCatalogueRequest = 7402
+
+    private val navy = Color.rgb(5, 20, 42)
+    private val cyan = Color.rgb(0, 190, 245)
+    private val ink = Color.rgb(22, 38, 60)
+    private val muted = Color.rgb(91, 108, 130)
+    private val paper = Color.rgb(243, 248, 253)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33) {
+            homeBackCallback = OnBackInvokedCallback { handleBackPress() }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, homeBackCallback!!
+            )
+        }
+        startupStartedAt = SystemClock.elapsedRealtime()
+        showStartup()
+        initializeApp()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        // Keep the same behavior on Android 13+ for apps/devices that dispatch the
+        // legacy callback; the registered OnBackInvoked callback covers predictive back.
+        handleBackPress()
+    }
+
+    private fun handleBackPress() {
+        val insets = ViewCompat.getRootWindowInsets(window.decorView)
+        if (insets?.isVisible(WindowInsetsCompat.Type.ime()) == true) {
+            WindowInsetsControllerCompat(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
+            return
+        }
+        if (activeScreen != "Home") {
+            lastHomeBackPress = 0L
+            showHome()
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastHomeBackPress <= 2_000L) {
+            finish()
+        } else {
+            lastHomeBackPress = now
+            toast("Press back again to exit")
+        }
+    }
+
+    override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            homeBackCallback?.let(onBackInvokedDispatcher::unregisterOnBackInvokedCallback)
+        }
+        super.onDestroy()
+    }
+
+    private fun showStartup() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+        val root = FrameLayout(this).apply { setBackgroundColor(navy) }
+        val artwork = ImageView(this).apply {
+            setImageResource(R.drawable.alnajma_splash)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        root.addView(artwork, FrameLayout.LayoutParams(-1, -1))
+        val track = View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(0, 30, 62))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.rgb(20, 81, 123))
+            }
+        }
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(cyan)
+            setPadding(0, 0, 0, 0)
+            minimumHeight = dp(8)
+            maxHeight = dp(8)
+        }
+        root.addView(track)
+        root.addView(progress)
+        root.post {
+            val image = artwork.drawable ?: return@post
+            val imageW = image.intrinsicWidth.toFloat()
+            val imageH = image.intrinsicHeight.toFloat()
+            if (imageW <= 0f || imageH <= 0f || root.width == 0 || root.height == 0) return@post
+            val scale = minOf(root.width / imageW, root.height / imageH)
+            val shownW = imageW * scale
+            val shownH = imageH * scale
+            val left = (root.width - shownW) / 2f + shownW * 0.30f
+            val top = (root.height - shownH) / 2f + shownH * 0.723f
+            val barWidth = (shownW * 0.40f).toInt()
+            val barHeight = dp(8)
+            listOf(track, progress).forEach { view ->
+                view.layoutParams = FrameLayout.LayoutParams(barWidth, barHeight).apply {
+                    leftMargin = left.toInt()
+                    topMargin = top.toInt()
+                    gravity = Gravity.TOP or Gravity.LEFT
+                }
+            }
+        }
+        setContentView(root)
+    }
+
+    private fun initializeApp() {
+        Thread {
+            try {
+                val initializedDb = ProductDb(applicationContext)
+                val cataloguePrefs = getSharedPreferences("catalogue_seed", MODE_PRIVATE)
+                if (initializedDb.count() == 0 || cataloguePrefs.getInt("version", 0) < 6) {
+                    initializedDb.importDemo(applicationContext)
+                    cataloguePrefs.edit().putInt("version", 6).apply()
+                }
+                val minimumSplashMs = 850L
+                val remaining = (minimumSplashMs - (SystemClock.elapsedRealtime() - startupStartedAt)).coerceAtLeast(0L)
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (!isFinishing) {
+                        db = initializedDb
+                        showHome()
+                    }
+                }, remaining)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (!isFinishing) AlertDialog.Builder(this)
+                        .setTitle("Unable to start AL Najma")
+                        .setMessage("App data could not be initialized.\n${e.localizedMessage ?: "Please try again."}")
+                        .setPositiveButton("Retry") { _, _ -> initializeApp() }
+                        .setNegativeButton("Close") { _, _ -> finish() }
+                        .setCancelable(false)
+                        .show()
+                }
+            }
+        }.start()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun base(title: String, dark: Boolean = false) {
+        activeScreen = title
+        darkUiActive = dark
+        WindowInsetsControllerCompat(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+        WindowCompat.setDecorFitsSystemWindows(window, true)
+        val pageColor = if (dark) navy else paper
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(pageColor) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(20, 18, 20, 16)
+            setBackgroundColor(if (dark) Color.rgb(3, 14, 31) else navy)
+        }
+        titleView = TextView(this).apply { text = title; textSize = 23f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD }
+        header.addView(titleView)
+        val subtitle = TextView(this).apply { text = "AL NAJMA  •  NETWORKING & SECURITY SYSTEMS"; textSize = 10f; setTextColor(0xFF57D8FF.toInt()); setPadding(0, 5, 0, 0) }
+        header.addView(subtitle)
+        root.addView(header)
+        val scroll = ScrollView(this)
+        content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 16, 16, 22); setBackgroundColor(pageColor) }
+        scroll.addView(content)
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(bottomNavigation(), LinearLayout.LayoutParams(-1, dp(54)))
+        setContentView(root)
+    }
+
+    private fun bottomNavigation(): LinearLayout = LinearLayout(this).apply {
+        setBackgroundColor(navy); orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+        listOf("Home", "Calculator", "Billing", "Inventory", "Catalogues").forEach { label ->
+            val b = Button(this@MainActivity).apply {
+                text = label; textSize = 9f; isAllCaps = false; setTextColor(Color.WHITE)
+                setPadding(2, 4, 2, 4); minWidth = 0
+                background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+                setOnClickListener { when (label) {
+                    "Home" -> showHome(); "Calculator" -> showCalculator(); "Billing" -> showBilling()
+                    "Inventory" -> showInventory(); else -> showCatalogues()
+                } }
+            }
+            addView(b, LinearLayout.LayoutParams(0, -1, 1f))
+        }
+    }
+
+    private fun text(s: String, size: Float = 14f, color: Int = ink, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            text = s; textSize = size
+            setTextColor(if (darkUiActive) when (color) {
+                navy, ink -> Color.WHITE
+                muted -> Color.rgb(157, 180, 207)
+                else -> color
+            } else color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 3, 0, 3)
+        }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL; setPadding(14, 13, 14, 13)
+        background = GradientDrawable().apply {
+            setColor(if (darkUiActive) Color.rgb(8, 26, 51) else Color.WHITE)
+            cornerRadius = dp(14).toFloat()
+            setStroke(dp(1), if (darkUiActive) Color.rgb(21, 77, 125) else Color.rgb(222, 233, 245))
+        }
+        elevation = if (darkUiActive) 0f else 2f
+    }
+    private fun addCard(v: View, bottom: Int = 12) {
+        val lp = LinearLayout.LayoutParams(-1, -2); lp.bottomMargin = bottom; content.addView(v, lp)
+    }
+    private fun button(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label; isAllCaps = false; setTextColor(Color.WHITE)
+            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.rgb(0, 111, 231), cyan)).apply { cornerRadius = dp(10).toFloat() }
+            setOnClickListener { onClick() }
+        }
+    private fun field(hint: String, value: String = "", inputType: Int = android.text.InputType.TYPE_CLASS_TEXT): EditText =
+        EditText(this).apply {
+            this.hint = hint; setText(value); textSize = 14f; setSingleLine(true); this.inputType = inputType
+            setTextColor(if (darkUiActive) Color.WHITE else ink)
+            setHintTextColor(if (darkUiActive) Color.rgb(151, 177, 205) else muted)
+            background = GradientDrawable().apply {
+                setColor(if (darkUiActive) Color.rgb(11, 36, 67) else Color.WHITE)
+                cornerRadius = dp(9).toFloat()
+                setStroke(dp(1), if (darkUiActive) Color.rgb(27, 91, 147) else Color.rgb(194, 216, 237))
+            }
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+        }
+
+    private fun showHome() {
+        activeScreen = "Home"
+        lastHomeBackPress = 0L
+        darkUiActive = true
+        WindowInsetsControllerCompat(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+        WindowCompat.setDecorFitsSystemWindows(window, true)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(navy) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(10), dp(20), dp(8)); setBackgroundColor(Color.rgb(3, 14, 31))
+        }
+        val brand = TextView(this).apply {
+            text = SpannableString("AL NAJMA").apply { setSpan(ForegroundColorSpan(cyan), 3, 8, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
+            textSize = 21f; letterSpacing = 0.06f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
+        }
+        header.addView(brand)
+        header.addView(TextView(this).apply {
+            text = "NETWORKING & SECURITY SYSTEMS"; textSize = 9f; letterSpacing = 0.08f; setTextColor(0xFF8CE8FF.toInt())
+        })
+        root.addView(header, LinearLayout.LayoutParams(-1, dp(64)))
+
+        val scroll = ScrollView(this)
+        content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(18)); setBackgroundColor(navy) }
+        val hero = FrameLayout(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(4, 42, 82), Color.rgb(5, 22, 46))).apply { cornerRadius = dp(18).toFloat() }
+            clipToOutline = true
+        }
+        hero.addView(SkylineHeroView(this), FrameLayout.LayoutParams(-1, -1))
+        val greeting = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(20), dp(18), 0) }
+        greeting.addView(TextView(this).apply { text = "Hello,"; textSize = 22f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD })
+        greeting.addView(TextView(this).apply { text = "Welcome to AL NAJMA"; textSize = 15f; setTextColor(Color.rgb(210, 231, 252)) })
+        hero.addView(greeting)
+        content.addView(hero, LinearLayout.LayoutParams(-1, dp(162)).apply { bottomMargin = dp(14) })
+
+        val rowOne = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rowOne.addView(homeShortcut("▤", "New Invoice") { startNewInvoice() }, LinearLayout.LayoutParams(0, dp(108), 1f).apply { rightMargin = dp(6) })
+        rowOne.addView(homeShortcut("▣", "Catalogue") { showCatalogues() }, LinearLayout.LayoutParams(0, dp(108), 1f).apply { leftMargin = dp(6) })
+        content.addView(rowOne, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        val rowTwo = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rowTwo.addView(homeShortcut("▦", "CCTV Storage\nCalculator") { showCalculator() }, LinearLayout.LayoutParams(0, dp(108), 1f).apply { rightMargin = dp(6) })
+        rowTwo.addView(homeShortcut("▤", "Product Inventory") { showInventory() }, LinearLayout.LayoutParams(0, dp(108), 1f).apply { leftMargin = dp(6) })
+        content.addView(rowTwo, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(13) })
+
+        val stats = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        stats.addView(statTile("Recent Invoices", db.invoiceCount().toString()), LinearLayout.LayoutParams(0, dp(72), 1f).apply { rightMargin = dp(6) })
+        stats.addView(statTile("Total Sales", "KWD ${money(db.totalSales())}"), LinearLayout.LayoutParams(0, dp(72), 1f).apply { leftMargin = dp(6) })
+        content.addView(stats, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+
+        val quick = card()
+        quick.addView(TextView(this).apply { text = "Quick Access"; textSize = 16f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD })
+        quick.addView(TextView(this).apply { text = "Cameras, routers, switches and installation accessories"; textSize = 12f; setTextColor(Color.rgb(157, 180, 207)); setPadding(0, dp(5), 0, dp(8)) })
+        quick.addView(button("View Inventory  →") { showInventory() })
+        quick.addView(button("Recent Invoices  →") { showInvoiceHistory() })
+        content.addView(quick, LinearLayout.LayoutParams(-1, -2))
+        scroll.addView(content)
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(bottomNavigation(), LinearLayout.LayoutParams(-1, dp(54)))
+        setContentView(root)
+    }
+
+    private fun homeShortcut(icon: String, label: String, onClick: () -> Unit): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(9), dp(10), dp(9), dp(9))
+        background = GradientDrawable().apply {
+            setColor(Color.rgb(8, 31, 59)); cornerRadius = dp(14).toFloat(); setStroke(dp(1), Color.rgb(20, 88, 146))
+        }
+        addView(TextView(this@MainActivity).apply { text = icon; textSize = 30f; setTextColor(cyan); gravity = Gravity.CENTER })
+        addView(TextView(this@MainActivity).apply { text = label; textSize = 12f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD })
+        setOnClickListener { onClick() }
+    }
+
+    private fun statTile(label: String, value: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), dp(7), dp(12), dp(7))
+        background = GradientDrawable().apply {
+            setColor(Color.rgb(8, 31, 59)); cornerRadius = dp(12).toFloat(); setStroke(dp(1), Color.rgb(20, 88, 146))
+        }
+        addView(TextView(this@MainActivity).apply { text = label; textSize = 10f; setTextColor(Color.rgb(167, 199, 228)) })
+        addView(TextView(this@MainActivity).apply { text = value; textSize = 17f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD })
+    }
+
+    private fun showCalculator() {
+        base("CCTV Storage Calculator", dark = true)
+        val c = card()
+        c.addView(text("Recording parameters", 17f, cyan, true))
+        fun spinner(options: List<String>): Spinner {
+            val control = Spinner(this)
+            control.adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, options) {
+                override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View =
+                    TextView(this@MainActivity).apply {
+                        text = getItem(position); textSize = 14f; setTextColor(Color.WHITE)
+                        gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), 0, dp(14), 0)
+                    }
+                override fun getDropDownView(position: Int, convertView: View?, parent: android.view.ViewGroup): View =
+                    TextView(this@MainActivity).apply {
+                        text = getItem(position); textSize = 14f; setTextColor(Color.WHITE)
+                        setBackgroundColor(Color.rgb(8, 26, 51)); setPadding(dp(14), dp(12), dp(14), dp(12))
+                    }
+            }
+            control.background = GradientDrawable().apply {
+                setColor(Color.rgb(11, 36, 67)); cornerRadius = dp(9).toFloat(); setStroke(dp(1), Color.rgb(27, 91, 147))
+            }
+            return control
+        }
+        fun addParameter(label: String, control: View) {
+            c.addView(text(label, 12f, Color.rgb(190, 215, 240), true))
+            c.addView(control, LinearLayout.LayoutParams(-1, dp(48)).apply { bottomMargin = dp(8) })
+        }
+        val cameras = field("", "4", android.text.InputType.TYPE_CLASS_NUMBER)
+        val resolution = spinner(listOf("2MP (1080P)", "3MP", "4MP", "5MP", "8MP (4K)"))
+        val codec = spinner(listOf("H.265", "H.265+", "H.264"))
+        val bitrate = field("", "4", android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val days = field("", "120", android.text.InputType.TYPE_CLASS_NUMBER)
+        val hours = field("", "24", android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        addParameter("Number of Cameras", cameras)
+        addParameter("Resolution", resolution)
+        addParameter("Codec", codec)
+        addParameter("Bitrate per Camera (Mbps)", bitrate)
+        addParameter("Recording Days", days)
+        addParameter("Recording Hours per Day", hours)
+
+        val resultCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(7, 45, 86), Color.rgb(6, 29, 56))).apply { cornerRadius = dp(14).toFloat() }
+        }
+        resultCard.addView(text("Estimated Storage", 16f, Color.WHITE, true).apply { gravity = Gravity.CENTER })
+        val result = TextView(this).apply { textSize = 30f; setTextColor(cyan); gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD }
+        resultCard.addView(result)
+        val details = TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(190, 215, 240)); gravity = Gravity.CENTER }
+        resultCard.addView(details)
+        c.addView(resultCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(10) })
+        c.addView(text("Bitrate already includes codec compression. FPS is a reference value and is not multiplied into the estimate.", 11f, Color.rgb(157, 180, 207)))
+
+        fun calculate() {
+            val n = cameras.text.toString().toDoubleOrNull() ?: 0.0
+            val mbps = bitrate.text.toString().toDoubleOrNull() ?: 0.0
+            val d = days.text.toString().toDoubleOrNull() ?: 0.0
+            val h = hours.text.toString().toDoubleOrNull() ?: 0.0
+            if (n <= 0 || mbps <= 0 || d <= 0 || h <= 0 || h > 24) {
+                result.text = "Check values"
+                details.text = "Recording hours must be from 1 to 24."
+            } else {
+                val gb = n * mbps * 1000000.0 / 8.0 * (h * 3600.0 * d) / 1_000_000_000.0
+                val tb = gb / 1000.0
+                val recommended = ceil(tb / 0.9 * 2.0) / 2.0
+                result.text = String.format(Locale.US, "%.2f TB", tb)
+                details.text = String.format(Locale.US, "≈ %,d GB  •  Recommended drive: %.1f TB", gb.toLong(), recommended)
+            }
+        }
+        c.addView(button("▦   Calculate") { calculate() })
+        addCard(c)
+        calculate()
+    }
+
+    private fun showInventory() {
+        base("Product Inventory")
+        val search = field("Search: 8MP, 2MP audio, PoE, outdoor, model...")
+        val brands = Spinner(this)
+        val brandOptions = listOf("All brands") + db.all().map { it.brand }.distinct().sorted()
+        brands.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, brandOptions)
+        val cats = Spinner(this)
+        cats.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+            listOf("All categories") + db.all().map { it.category }.distinct().sorted())
+        addCard(card().apply {
+            addView(text("Search by product name, model or technical feature", 14f, navy, true))
+            addView(search); addView(text("Brand", 12f, muted)); addView(brands)
+            addView(text("Category", 12f, muted)); addView(cats)
+            addView(button("＋ Add inventory item") { chooseCustomInventoryType() })
+        })
+        val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(results)
+        fun refresh() {
+            results.removeAllViews()
+            val q = search.text.toString().trim().lowercase(Locale.ROOT)
+            val brand = brands.selectedItem?.toString() ?: "All brands"
+            val cat = cats.selectedItem?.toString() ?: "All categories"
+            val found = db.all().filter { p ->
+                val hay = listOf(p.brand,p.category,p.name,p.model,p.resolution,p.audio,p.night,p.network,p.features).joinToString(" ").lowercase(Locale.ROOT)
+                val words = q.split(Regex("\\s+")).filter { it.isNotBlank() }
+                (brand == "All brands" || p.brand.equals(brand, true)) &&
+                (cat == "All categories" || p.category.equals(cat, true)) &&
+                words.all { hay.contains(it) }
+            }
+            results.addView(text("${found.size} matching products", 13f, muted, true))
+            found.forEach { p ->
+                val item = card()
+                item.addView(text("${p.brand} • ${p.category}", 11f, cyan, true))
+                item.addView(text(p.name, 16f, navy, true))
+                item.addView(text(p.model, 12f, muted))
+                item.addView(text(listOf(p.resolution,p.audio,p.night,p.network).filter { it != "N/A" && it.isNotBlank() }.joinToString("  •  "), 12f))
+                item.addView(text(p.features, 11f, muted))
+                if (p.brand.equals("Custom", true) && p.model.startsWith("CUSTOM-")) {
+                    val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    actions.addView(button("Edit") { editCustomItemDialog(p) }, LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(4) })
+                    actions.addView(button("Delete") { confirmDeleteCustomItem(p) }, LinearLayout.LayoutParams(0, dp(44), 1f).apply { leftMargin = dp(4) })
+                    item.addView(actions)
+                } else item.addView(button("View details / edit prices") { productDialog(p) })
+                val itemLp = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = 9 }
+                results.addView(item, itemLp)
+            }
+            if (found.isEmpty()) results.addView(text("No matching products. Try fewer keywords or select All brands.", 13f, muted))
+        }
+        val watcher = object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refresh() }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        }
+        search.addTextChangedListener(watcher)
+        brands.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) { refresh() }
+        }
+        cats.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) { refresh() }
+        }
+        refresh()
+    }
+
+    private fun productDialog(p: Product) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(20, 8, 20, 0) }
+        box.addView(text("${p.brand} • ${p.model}", 16f, navy, true))
+        box.addView(text("${p.name}\n${p.category}\n${p.resolution} • ${p.audio}\n${p.night} • ${p.network}\n${p.features}", 13f, muted))
+        if (p.sourceUrl.isNotBlank()) {
+            box.addView(text("Open manufacturer / catalogue details  ↗", 12f, cyan, true).apply {
+                setOnClickListener {
+                    try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(p.sourceUrl))) }
+                    catch (_: Exception) { toast("No browser is available to open this source") }
+                }
+            })
+        }
+        val wholesale = field("Wholesale price (KWD)", if (p.wholesale == 0.0) "" else p.wholesale.toString(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val retail = field("Retail price (KWD)", if (p.retail == 0.0) "" else p.retail.toString(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        box.addView(wholesale); box.addView(retail)
+        AlertDialog.Builder(this).setTitle("Product details").setView(box)
+            .setPositiveButton("Save prices") { _, _ ->
+                db.updatePrice(p.id, wholesale.text.toString().toDoubleOrNull() ?: 0.0, retail.text.toString().toDoubleOrNull() ?: 0.0)
+                toast("Prices saved locally")
+            }.setNegativeButton("Close", null).show()
+    }
+
+    private fun chooseCustomInventoryType() {
+        AlertDialog.Builder(this).setTitle("Add to inventory")
+            .setItems(arrayOf("Device", "Accessory", "Satellite item")) { _, which ->
+                val category = when (which) {
+                    1 -> "Accessories"
+                    2 -> "Satellite"
+                    else -> "Custom Devices"
+                }
+                showCustomItemForm(category, null)
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun showCustomItemForm(category: String, product: Product?) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), 0) }
+        val nameField = field("Item name", product?.name.orEmpty())
+        val descriptionField = field("Description", product?.features.orEmpty()).apply {
+            setSingleLine(false); minLines = 3; maxLines = 5; gravity = Gravity.TOP or Gravity.START
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        val priceField = field("Price (KWD)", if (product == null || product.retail == 0.0) "" else product.retail.toString(),
+            android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val itemType = when (category) { "Accessories" -> "Accessory"; "Satellite" -> "Satellite item"; else -> "Device" }
+        box.addView(text("$itemType details", 14f, cyan, true))
+        box.addView(nameField); box.addView(descriptionField); box.addView(priceField)
+        AlertDialog.Builder(this).setTitle(if (product == null) "Add inventory item" else "Edit inventory item")
+            .setView(box)
+            .setPositiveButton(if (product == null) "Save" else "Save changes") { _, _ ->
+                val name = nameField.text.toString().trim()
+                val description = descriptionField.text.toString().trim()
+                val price = priceField.text.toString().toDoubleOrNull()
+                if (name.isBlank() || description.isBlank() || price == null || price < 0.0) {
+                    toast("Enter an item name, description, and valid price")
+                } else {
+                    if (product == null) db.addCustom(category, name, description, price)
+                    else db.updateCustom(product.id, category, name, description, price)
+                    toast(if (product == null) "Item added to inventory" else "Inventory item updated")
+                    showInventory()
+                }
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun editCustomItemDialog(product: Product) = showCustomItemForm(product.category, product)
+
+    private fun confirmDeleteCustomItem(product: Product) {
+        AlertDialog.Builder(this).setTitle("Delete inventory item?")
+            .setMessage("${product.name} will be removed from your inventory.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                db.deleteCustom(product.id)
+                toast("Inventory item deleted")
+                showInventory()
+            }.show()
+    }
+
+    private fun startNewInvoice() {
+        editingInvoiceId = null
+        lines.clear()
+        customer = ""; customerPhone = ""; customerAddress = ""
+        invoiceDate = SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date())
+        discountPercent = 0.0; serviceCharge = 0.0
+        currentInvoiceNo = "AN-${System.currentTimeMillis().toString().takeLast(6)}"
+        showBilling()
+    }
+
+    private fun showBilling() {
+        base(if (editingInvoiceId == null) "Create Invoice" else "Edit Invoice", dark = true)
+        if (currentInvoiceNo.isBlank()) currentInvoiceNo = "AN-${System.currentTimeMillis().toString().takeLast(6)}"
+        val form = card()
+        form.addView(text("●  Customer Details", 15f, cyan, true))
+        val customerField = field("Customer name", customer)
+        val customerPhoneField = field("Customer phone", customerPhone, android.text.InputType.TYPE_CLASS_PHONE)
+        val addressField = field("Customer address", customerAddress)
+        fun labelled(label: String, input: View) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(text(label, 11f, Color.rgb(173, 205, 234), true))
+            addView(input, LinearLayout.LayoutParams(-1, dp(44)))
+        }
+        form.addView(labelled("Customer Name", customerField))
+        form.addView(labelled("Phone Number", customerPhoneField), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+        form.addView(labelled("Address", addressField), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+        val dateField = field("", invoiceDate)
+        val invoiceMeta = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        invoiceMeta.addView(labelled("Invoice Date", dateField), LinearLayout.LayoutParams(0, -2, 1.2f).apply { rightMargin = dp(8) })
+        invoiceMeta.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(text("Invoice No.", 11f, Color.rgb(173, 205, 234), true))
+            addView(TextView(this@MainActivity).apply {
+                text = currentInvoiceNo; textSize = 14f; setTextColor(Color.WHITE); gravity = Gravity.CENTER_VERTICAL
+                background = GradientDrawable().apply { setColor(Color.rgb(11, 36, 67)); cornerRadius = dp(9).toFloat(); setStroke(dp(1), Color.rgb(27, 91, 147)) }
+                setPadding(dp(12), 0, dp(12), 0)
+            }, LinearLayout.LayoutParams(-1, dp(44)))
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        form.addView(invoiceMeta, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+        val discountField = field("Discount (%)", discountPercent.toString(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val serviceField = field("Service charge (KWD)", if (serviceCharge == 0.0) "0.000" else serviceCharge.toString(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val charges = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("Discount (%)" to discountField, "Service Charge (KWD)" to serviceField).forEachIndexed { index, pair ->
+            val input = labelled(pair.first, pair.second)
+            charges.addView(input, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                if (index < 2) rightMargin = dp(6)
+                if (index > 0) leftMargin = dp(6)
+            })
+        }
+        form.addView(charges, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        addCard(form)
+        val listCard = card()
+        var refreshTotals: () -> Unit = {}
+        val itemsHeader = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        itemsHeader.addView(text("Items", 16f, cyan, true), LinearLayout.LayoutParams(0, -2, 1f))
+        val addItemButton = button("＋ Add Item") {}
+        itemsHeader.addView(addItemButton)
+        listCard.addView(itemsHeader)
+        val linesView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        listCard.addView(linesView)
+        val totals = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply { setColor(Color.rgb(5, 24, 48)); cornerRadius = dp(12).toFloat(); setStroke(dp(1), Color.rgb(21, 77, 125)) }
+        }
+        val subtotalView = TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(190, 215, 240)) }
+        val discountView = TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(190, 215, 240)) }
+        val serviceView = TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(190, 215, 240)) }
+        val totalView = TextView(this).apply { textSize = 17f; setTextColor(cyan); typeface = Typeface.DEFAULT_BOLD }
+        listOf(subtotalView, discountView, serviceView, totalView).forEach { totals.addView(it) }
+        listCard.addView(totals, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        fun renderLines() {
+            linesView.removeAllViews()
+            lines.forEachIndexed { index, line ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = GradientDrawable().apply { setColor(Color.rgb(7, 25, 49)); cornerRadius = dp(11).toFloat() }
+                }
+                row.addView(text("${index + 1}. ${line.product.name}", 13f, Color.WHITE, true))
+                val details = invoiceProductDetails(line.product)
+                val amounts = "${line.qty} × ${money(line.price)} = ${money(line.qty * line.price)} $currency"
+                row.addView(text(listOf(details, amounts).filter { it.isNotBlank() }.joinToString("  •  "), 11f, Color.rgb(157, 180, 207)))
+                val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                actions.addView(button("Edit") { editLineDialog(line) { renderLines() } }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+                actions.addView(button("Remove") { lines.remove(line); renderLines() }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) })
+                row.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+                linesView.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+            }
+            refreshTotals()
+        }
+        fun watchTotals(field: EditText) {
+            field.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refreshTotals() }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        watchTotals(discountField); watchTotals(serviceField)
+        listCard.addView(button("Customer & invoice history") {
+            showInvoiceHistory(customerField.text.toString().trim())
+        })
+        fun syncInvoiceForm() {
+            customer = customerField.text.toString()
+            invoiceDate = dateField.text.toString()
+            customerPhone = customerPhoneField.text.toString()
+            customerAddress = addressField.text.toString()
+            discountPercent = discountField.text.toString().toDoubleOrNull()?.coerceIn(0.0, 100.0) ?: 0.0
+            serviceCharge = serviceField.text.toString().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+        }
+        listCard.addView(button(if (editingInvoiceId == null) "Export PDF  ↗" else "Save corrections & export PDF  ↗") {
+            syncInvoiceForm()
+            exportPdf()
+        })
+        listCard.addView(button("تصدير PDF بالعربية") {
+            syncInvoiceForm()
+            exportPdf(arabic = true)
+        })
+        addCard(listCard)
+        addItemButton.setOnClickListener {
+            chooseProductDialog(
+                onPick = { p -> addLineDialog(p) { renderLines() } },
+                onCustomAdded = { renderLines() }
+            )
+        }
+        refreshTotals = {
+            discountPercent = discountField.text.toString().toDoubleOrNull()?.coerceIn(0.0, 100.0) ?: 0.0
+            serviceCharge = serviceField.text.toString().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+            val subtotal = lines.sumOf { it.qty * it.price }
+            val discountAmount = subtotal * discountPercent / 100.0
+            val charge = serviceCharge
+            subtotalView.text = "Subtotal                         ${money(subtotal)} $currency"
+            discountView.text = "Discount (${money(discountPercent)}%)    −${money(discountAmount)} $currency"
+            serviceView.text = "Service charges               ${money(charge)} $currency"
+            totalView.text = "Grand Total                    ${money(subtotal - discountAmount + charge)} $currency"
+        }
+        renderLines()
+        refreshTotals()
+    }
+
+
+    private fun showInvoiceHistory(customerName: String = "") {
+        base("Invoice History", dark = true)
+        val filter = field("Search customer or invoice number", customerName)
+        addCard(card().apply {
+            addView(text("Saved invoices", 17f, cyan, true))
+            addView(text("Open a saved invoice to preview and share its PDF, edit corrections, make a corrected copy, or delete it.", 12f, Color.rgb(157, 180, 207)))
+            addView(filter)
+        })
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(list)
+        fun refresh() {
+            list.removeAllViews()
+            val query = filter.text.toString().trim().lowercase(Locale.ROOT)
+            val records = db.invoices().filter { record ->
+                query.isBlank() || record.customer.lowercase(Locale.ROOT).contains(query) || record.invoiceNo.lowercase(Locale.ROOT).contains(query)
+            }
+            list.addView(text("${records.size} saved invoices", 13f, Color.rgb(157, 180, 207), true))
+            val linkedPaths = records.map { it.pdfPath }.filter { it.isNotBlank() }.toSet()
+            val archivedPdfs = File(cacheDir, "shared").listFiles()
+                ?.filter { file -> file.isFile && file.name.startsWith("AL_Najma_Invoice_") && file.extension.equals("pdf", true) && file.absolutePath !in linkedPaths }
+                ?.filter { file -> query.isBlank() || file.name.lowercase(Locale.ROOT).contains(query) }
+                ?.sortedByDescending { it.lastModified() }.orEmpty()
+            if (records.isEmpty() && archivedPdfs.isEmpty()) {
+                list.addView(card().apply { addView(text("No saved invoices match this search.", 14f, Color.WHITE, true)) })
+            }
+            records.forEach { record ->
+                val item = card()
+                item.addView(text("${record.invoiceNo}  •  ${record.date}", 13f, cyan, true))
+                item.addView(text(record.customer.ifBlank { "Customer not entered" }, 16f, Color.WHITE, true))
+                item.addView(text("${record.items.size} items  •  ${money(record.total)} ${record.currency}", 12f, Color.rgb(190, 215, 240)))
+                item.addView(button("View / Share PDF") {
+                    loadSavedInvoice(record, duplicate = false)
+                    // Re-render from saved item data so older saved invoices also use
+                    // sanitized custom labels and the current PDF background layers.
+                    exportPdf(saveRecord = false, arabic = record.pdfPath.endsWith("_ar.pdf"))
+                })
+                val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                actions.addView(button("Edit") { loadSavedInvoice(record, duplicate = false); showBilling() },
+                    LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(4) })
+                actions.addView(button("Corrected Copy") { loadSavedInvoice(record, duplicate = true); showBilling() },
+                    LinearLayout.LayoutParams(0, dp(44), 1f).apply { leftMargin = dp(4); rightMargin = dp(4) })
+                actions.addView(button("Delete") { confirmDeleteInvoice(record) },
+                    LinearLayout.LayoutParams(0, dp(44), 1f).apply { leftMargin = dp(4) })
+                item.addView(actions)
+                addCard(item, 10)
+            }
+            if (archivedPdfs.isNotEmpty()) {
+                list.addView(text("Archived invoice PDFs", 16f, cyan, true))
+                list.addView(text("These PDFs were exported by an earlier app version. You can open, share, or delete them; their original editable item data was not saved.", 11f, Color.rgb(157, 180, 207)))
+                archivedPdfs.forEach { file ->
+                    val archiveCard = card()
+                    val exportedAt = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date(file.lastModified()))
+                    archiveCard.addView(text(exportedAt, 13f, Color.WHITE, true))
+                    archiveCard.addView(text(file.name, 10f, Color.rgb(157, 180, 207)))
+                    archiveCard.addView(button("Open / Share archived PDF") { showInvoicePreview(file) })
+                    archiveCard.addView(button("Delete archived PDF") {
+                        AlertDialog.Builder(this).setTitle("Delete archived PDF?")
+                            .setMessage("${file.name} will be removed from this phone.")
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Delete") { _, _ -> file.delete(); refresh() }.show()
+                    })
+                    addCard(archiveCard, 10)
+                }
+            }
+        }
+        filter.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refresh() }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        refresh()
+    }
+
+    private fun loadSavedInvoice(record: SavedInvoice, duplicate: Boolean) {
+        editingInvoiceId = if (duplicate) null else record.id
+        currentInvoiceNo = if (duplicate) "AN-${System.currentTimeMillis().toString().takeLast(6)}" else record.invoiceNo
+        customer = record.customer; invoiceDate = record.date; customerPhone = record.customerPhone
+        customerAddress = record.address; discountPercent = record.discountPercent
+        serviceCharge = record.serviceCharge; currency = record.currency
+        lines.clear(); lines.addAll(record.items.map { InvoiceLine(it.product, it.qty, it.price) })
+    }
+
+    private fun confirmDeleteInvoice(record: SavedInvoice) {
+        AlertDialog.Builder(this).setTitle("Delete invoice?")
+            .setMessage("${record.invoiceNo} for ${record.customer.ifBlank { "this customer" }} will be permanently removed from invoice history.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                db.deleteInvoice(record.id)
+                toast("Invoice deleted")
+                showInvoiceHistory()
+            }.show()
+    }
+
+    private fun chooseProductDialog(onPick: (Product) -> Unit, onCustomAdded: () -> Unit) {
+        val products = db.all()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), 0)
+        }
+        val search = field("Search name, model, brand, or category")
+        box.addView(search, LinearLayout.LayoutParams(-1, dp(50)))
+        val customButton = button("＋ Add custom invoice item") {}
+        box.addView(customButton, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(6) })
+        val list = ListView(this)
+        val pickerSurface = if (darkUiActive) Color.rgb(5, 24, 48) else Color.WHITE
+        list.setBackgroundColor(pickerSurface)
+        list.cacheColorHint = pickerSurface
+        list.divider = android.graphics.drawable.ColorDrawable(
+            if (darkUiActive) Color.rgb(27, 91, 147) else Color.rgb(220, 230, 238)
+        )
+        list.dividerHeight = dp(1)
+        box.addView(list, LinearLayout.LayoutParams(-1, dp(350)).apply { topMargin = dp(6) })
+        val noMatches = text("No matching inventory items. Use Add custom invoice item to enter it manually.", 13f, Color.rgb(157, 180, 207))
+        noMatches.gravity = Gravity.CENTER
+        box.addView(noMatches, LinearLayout.LayoutParams(-1, dp(100)))
+        list.emptyView = noMatches
+        var visibleProducts = products
+        val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1,
+            products.map { "${it.brand}  •  ${it.name}  •  ${it.model}" }) {
+            override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View =
+                (convertView as? TextView ?: TextView(this@MainActivity)).apply {
+                    text = getItem(position)
+                    textSize = 14f
+                    setTextColor(if (darkUiActive) Color.WHITE else ink)
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    minHeight = dp(48)
+                    setBackgroundColor(if (darkUiActive) Color.rgb(7, 25, 49) else Color.WHITE)
+                }
+        }
+        list.adapter = adapter
+        val dialog = AlertDialog.Builder(this).setTitle("Search inventory")
+            .setView(box).setNegativeButton("Close", null).create()
+        list.setOnItemClickListener { _, _, position, _ ->
+            val selected = visibleProducts.getOrNull(position) ?: return@setOnItemClickListener
+            dialog.dismiss()
+            onPick(selected)
+        }
+        customButton.setOnClickListener {
+            dialog.dismiss()
+            addCustomInvoiceItemDialog(onCustomAdded)
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val query = s?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                visibleProducts = products.filter { product ->
+                    val searchable = listOf(product.brand, product.category, product.name, product.model, product.features)
+                        .joinToString(" ").lowercase(Locale.ROOT)
+                    query.isBlank() || query.split(Regex("\\s+")).all(searchable::contains)
+                }
+                adapter.clear()
+                adapter.addAll(visibleProducts.map { "${it.brand}  •  ${it.name}  •  ${it.model}" })
+                adapter.notifyDataSetChanged()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        dialog.show()
+    }
+
+    private fun addCustomInvoiceItemDialog(onAdded: () -> Unit) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), 0)
+        }
+        val name = field("Item or service name")
+        val description = field("Description").apply {
+            setSingleLine(false); minLines = 2; maxLines = 4; gravity = Gravity.TOP or Gravity.START
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        val quantity = field("Quantity", "1", android.text.InputType.TYPE_CLASS_NUMBER)
+        val price = field("Unit price (KWD)", "", android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val saveToInventory = CheckBox(this).apply {
+            text = "Also save this item to inventory"
+            setTextColor(if (darkUiActive) Color.WHITE else ink)
+        }
+        val category = Spinner(this)
+        val categories = listOf("Custom Devices", "Accessories", "Satellite")
+        category.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, categories)
+        box.addView(name); box.addView(description); box.addView(quantity); box.addView(price)
+        box.addView(saveToInventory); box.addView(text("Inventory category (when saved)", 12f, cyan, true)); box.addView(category)
+
+        val dialog = AlertDialog.Builder(this).setTitle("Custom invoice item")
+            .setView(box).setNegativeButton("Cancel", null).setPositiveButton("Add to invoice", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val itemName = name.text.toString().trim()
+                val itemDescription = description.text.toString().trim()
+                val itemQuantity = quantity.text.toString().toIntOrNull() ?: 0
+                val itemPrice = price.text.toString().toDoubleOrNull()
+                if (itemName.isBlank() || itemDescription.isBlank() || itemQuantity <= 0 || itemPrice == null || itemPrice < 0.0) {
+                    toast("Enter a name, description, quantity, and valid unit price")
+                    return@setOnClickListener
+                }
+                val selectedCategory = category.selectedItem?.toString() ?: "Custom Devices"
+                val product = if (saveToInventory.isChecked) {
+                    db.addCustom(selectedCategory, itemName, itemDescription, itemPrice)
+                } else {
+                    Product(0, "Custom", "Invoice Item", itemName, "ONE-OFF-${System.currentTimeMillis()}",
+                        "N/A", "N/A", "N/A", "N/A", itemDescription, 0.0, itemPrice, "")
+                }
+                lines.add(InvoiceLine(product, itemQuantity, itemPrice))
+                dialog.dismiss()
+                onAdded()
+                toast(if (saveToInventory.isChecked) "Added to invoice and inventory" else "Added to this invoice")
+            }
+        }
+        dialog.show()
+    }
+
+    private fun addLineDialog(p: Product, onDone: () -> Unit) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(20, 8, 20, 0) }
+        box.addView(text(invoiceProductLabel(p), 14f, navy, true))
+        val qty = field("Quantity", "1", android.text.InputType.TYPE_CLASS_NUMBER)
+        val price = field("Unit selling price (KWD)", if (p.retail > 0) p.retail.toString() else "", android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        box.addView(qty); box.addView(price)
+        AlertDialog.Builder(this).setTitle("Add invoice item").setView(box)
+            .setPositiveButton("Add") { _, _ ->
+                val q = qty.text.toString().toIntOrNull() ?: 1
+                val pr = price.text.toString().toDoubleOrNull() ?: 0.0
+                if (q > 0) { lines.add(InvoiceLine(p, q, pr)); onDone() }
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun editLineDialog(line: InvoiceLine, onDone: () -> Unit) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(20,8,20,0) }
+        val qty = field("Quantity", line.qty.toString(), android.text.InputType.TYPE_CLASS_NUMBER)
+        val price = field("Unit price", line.price.toString(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        box.addView(qty); box.addView(price)
+        AlertDialog.Builder(this).setTitle("Edit invoice item").setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                line.qty = qty.text.toString().toIntOrNull() ?: line.qty
+                line.price = price.text.toString().toDoubleOrNull() ?: line.price
+                onDone()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+
+    private fun invoiceProductLabel(product: Product): String {
+        val model = product.model.trim()
+        return if (model.isNotEmpty() && !model.equals("N/A", true) && !isInternalInvoiceModel(product, model)) {
+            "${product.name} ($model)"
+        } else product.name
+    }
+
+    private fun isInternalInvoiceModel(product: Product, model: String = product.model.trim()): Boolean =
+        product.brand.equals("Custom", true) &&
+            (model.startsWith("CUSTOM-", true) || model.startsWith("ONE-OFF-", true))
+
+    private fun invoiceProductDetails(product: Product): String = buildList {
+        if (!product.brand.equals("Custom", true) && product.brand.isNotBlank()) add(product.brand)
+        val model = product.model.trim()
+        if (model.isNotBlank() && !model.equals("N/A", true) && !isInternalInvoiceModel(product, model)) add(model)
+    }.joinToString("  •  ")
+
+    private fun containsArabic(text: String): Boolean = text.any { character ->
+        when (Character.UnicodeBlock.of(character)) {
+            Character.UnicodeBlock.ARABIC,
+            Character.UnicodeBlock.ARABIC_SUPPLEMENT,
+            Character.UnicodeBlock.ARABIC_EXTENDED_A,
+            Character.UnicodeBlock.ARABIC_PRESENTATION_FORMS_A,
+            Character.UnicodeBlock.ARABIC_PRESENTATION_FORMS_B -> true
+            else -> false
+        }
+    }
+
+    private fun drawInvoiceText(
+        canvas: Canvas,
+        text: String,
+        left: Float,
+        right: Float,
+        baseline: Float,
+        paint: Paint,
+        alignment: Layout.Alignment? = null
+    ) {
+        if (text.isEmpty() || right <= left) return
+        val rtl = containsArabic(text)
+        val resolvedAlignment = alignment ?: if (rtl) Layout.Alignment.ALIGN_OPPOSITE else Layout.Alignment.ALIGN_NORMAL
+        if (!rtl) {
+            val measuredWidth = paint.measureText(text)
+            val x = when (resolvedAlignment) {
+                Layout.Alignment.ALIGN_CENTER -> left + (right - left - measuredWidth) / 2f
+                Layout.Alignment.ALIGN_OPPOSITE -> right - measuredWidth
+                else -> left
+            }
+            canvas.drawText(text, x, baseline, paint)
+            return
+        }
+        val textPaint = TextPaint(paint)
+        val layout = StaticLayout.Builder.obtain(
+            text, 0, text.length, textPaint, (right - left).toInt().coerceAtLeast(1)
+        ).setAlignment(resolvedAlignment)
+            .setTextDirection(TextDirectionHeuristics.RTL)
+            .setIncludePad(false)
+            .build()
+        canvas.save()
+        canvas.translate(left, baseline - layout.getLineBaseline(0))
+        layout.draw(canvas)
+        canvas.restore()
+    }
+
+    private fun drawInvoiceNetworkBackground(canvas: Canvas, pageWidth: Float, pageHeight: Float) {
+        val networkLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(24, 64, 155, 215)
+            strokeWidth = 0.65f
+        }
+        val nodePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(34, 51, 145, 210)
+            style = Paint.Style.FILL
+        }
+        val nodes = listOf(
+            // Upper-right edge cluster, matching the original invoice reference.
+            listOf(.43f to .00f, .56f to .035f, .68f to .00f, .81f to .055f, .94f to .015f,
+                .51f to .13f, .64f to .16f, .77f to .12f, .90f to .19f, 1.00f to .22f,
+                .59f to .27f, .73f to .25f, .86f to .32f, 1.00f to .37f),
+            // Lower-left edge cluster.
+            listOf(.00f to .48f, .13f to .53f, .26f to .49f, .39f to .57f, .03f to .65f,
+                .17f to .68f, .31f to .72f, .43f to .80f, .00f to .83f, .15f to .90f,
+                .30f to .89f, .43f to .98f)
+        )
+        nodes.forEach { cluster ->
+            val points = cluster.map { (x, y) -> x * pageWidth to y * pageHeight }
+            points.forEachIndexed { index, (x, y) ->
+                if (index + 1 < points.size) canvas.drawLine(x, y, points[index + 1].first, points[index + 1].second, networkLine)
+                if (index + 2 < points.size) canvas.drawLine(x, y, points[index + 2].first, points[index + 2].second, networkLine)
+                canvas.drawCircle(x, y, 2.4f, nodePaint)
+            }
+        }
+    }
+
+    private fun drawInvoiceLogoWatermark(canvas: Canvas, pageWidth: Float) {
+        try {
+            val decodedLogo = BitmapFactory.decodeResource(resources, R.drawable.alnajma_logo) ?: return
+            val logo = decodedLogo.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
+            decodedLogo.recycle()
+            val pixels = IntArray(logo.width * logo.height)
+            logo.getPixels(pixels, 0, logo.width, 0, 0, logo.width, logo.height)
+            for (index in pixels.indices) {
+                val pixel = pixels[index]
+                val red = Color.red(pixel)
+                val green = Color.green(pixel)
+                val blueChannel = Color.blue(pixel)
+                val brightest = maxOf(red, green, blueChannel)
+                val darkest = minOf(red, green, blueChannel)
+                if (darkest > 248 && brightest - darkest < 12) {
+                    pixels[index] = Color.TRANSPARENT
+                } else {
+                    pixels[index] = Color.argb(32, red, green, blueChannel)
+                }
+            }
+            logo.setPixels(pixels, 0, logo.width, 0, 0, logo.width, logo.height)
+            val width = 340f
+            val height = width * logo.height / logo.width
+            val left = (pageWidth - width) / 2f
+            val top = 330f
+            canvas.drawBitmap(logo, null,
+                android.graphics.RectF(left, top, left + width, top + height),
+                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            logo.recycle()
+        } catch (_: Exception) {}
+    }
+
+    private fun exportPdf(saveRecord: Boolean = true, arabic: Boolean = false) {
+        if (lines.isEmpty()) { toast("Add at least one product first"); return }
+        if (lines.size > 20) { toast("This invoice layout supports up to 20 visible items. Split larger orders into multiple invoices."); return }
+        val doc = PdfDocument()
+        val pageWidth = 595
+        // Measure wrapped product names before creating the PDF page so the table,
+        // totals, and footer can all move down together when rows need extra lines.
+        val left = 28f
+        val top = 179f
+        val widths = floatArrayOf(38f, 229f, 55f, 102f, 115f)
+        val xs = FloatArray(widths.size + 1)
+        xs[0] = left
+        for (i in widths.indices) xs[i + 1] = xs[i] + widths[i]
+        val headerH = 27f
+        val maxRows = 15
+        val rowCount = maxOf(maxRows, lines.size.coerceAtMost(20))
+        val productPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = 7.2f
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        }
+        val productRows = lines.take(rowCount).map { item ->
+            val content = invoiceProductLabel(item.product)
+            val maxWidth = widths[1] - 12f
+            val wrapped = mutableListOf<String>()
+            var remaining = content.trim()
+            while (remaining.isNotEmpty()) {
+                val fit = productPaint.breakText(remaining, true, maxWidth, null).coerceAtLeast(1)
+                var end = fit.coerceAtMost(remaining.length)
+                if (end < remaining.length) {
+                    val space = remaining.lastIndexOf(' ', end - 1)
+                    if (space > 0) end = space
+                }
+                wrapped += remaining.substring(0, end).trim()
+                remaining = remaining.substring(end).trimStart()
+            }
+            val lineHeight = productPaint.fontMetrics.let { it.descent - it.ascent }
+            wrapped to maxOf(23f, wrapped.size * lineHeight + 10f)
+        }
+        val rowHeights = (0 until rowCount).map { index -> productRows.getOrNull(index)?.second ?: 23f }
+        val tableBottom = top + headerH + rowHeights.sum()
+        val totalsTop = tableBottom + 14f
+        val footerY = maxOf(812f, totalsTop + 4 * 20f + 28f)
+        val pageHeight = maxOf(842, kotlin.math.ceil(footerY + 30f).toInt())
+        val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create())
+        val canvas = page.canvas
+        val blue = Color.rgb(0, 145, 224)
+        val darkBlue = Color.rgb(5, 25, 52)
+        val paleBlue = Color.rgb(223, 244, 255)
+        val gridBlue = Color.rgb(57, 155, 218)
+        val textBlue = Color.rgb(15, 39, 68)
+        val lightBlue = Color.rgb(246, 251, 255)
+        val grey = Color.rgb(91, 108, 130)
+
+        fun paint(color: Int, size: Float, bold: Boolean = false): Paint =
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                textSize = size
+                typeface = if (bold) Typeface.create("sans-serif", Typeface.BOLD) else Typeface.create("sans-serif", Typeface.NORMAL)
+            }
+        val p = paint(textBlue, 9f)
+        val small = paint(grey, 7.5f)
+        val white = paint(Color.WHITE, 9f, true)
+        val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = gridBlue; strokeWidth = 0.8f }
+        val thin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(190, 216, 239); strokeWidth = 0.6f }
+
+        canvas.drawColor(Color.WHITE)
+        drawInvoiceNetworkBackground(canvas, pageWidth.toFloat(), pageHeight.toFloat())
+
+        // Company brand at the upper-left, with the reference navy/blue wordmark style.
+        val brandNavy = paint(darkBlue, 22f, true)
+        val brandBlue = paint(blue, 22f, true)
+        canvas.drawText("AL ", 36f, 48f, brandNavy)
+        canvas.drawText("NAJMA", 36f + brandNavy.measureText("AL "), 48f, brandBlue)
+        val subtitle = if (arabic) "أنظمة الشبكات والأمن" else "NETWORKING & SECURITY SYSTEMS"
+        val subtitlePaint = paint(darkBlue, 7.2f, true)
+        if (arabic) {
+            drawInvoiceText(canvas, subtitle, 36f, 360f, 67f, subtitlePaint, Layout.Alignment.ALIGN_OPPOSITE)
+        } else {
+            var subtitleX = 36f
+            subtitle.forEach { letter ->
+                canvas.drawText(letter.toString(), subtitleX, 67f, subtitlePaint)
+                subtitleX += subtitlePaint.measureText(letter.toString()) + 1.25f
+            }
+        }
+        val contactName = paint(textBlue, 8.2f, true)
+        val contactPhone = paint(textBlue, 7.5f)
+        val contactRight = 559f
+        val firstContact = if (arabic) "نجيب" else "Nejeeb"
+        val secondContact = if (arabic) "مشهوك" else "Mahshook"
+        drawInvoiceText(canvas, firstContact, 455f, contactRight, 37f, contactName, Layout.Alignment.ALIGN_OPPOSITE)
+        canvas.drawText("+965 66995128", contactRight - contactPhone.measureText("+965 66995128"), 48f, contactPhone)
+        drawInvoiceText(canvas, secondContact, 455f, contactRight, 65f, contactName, Layout.Alignment.ALIGN_OPPOSITE)
+        canvas.drawText("+965 66679720", contactRight - contactPhone.measureText("+965 66679720"), 76f, contactPhone)
+        canvas.drawLine(28f, 91f, 567f, 91f, line)
+
+        // Customer details on the left and invoice metadata on the right.
+        val label = paint(textBlue, 9f)
+        val value = paint(textBlue, 10f, true)
+        canvas.drawLine(372f, 105f, 372f, 171f, line)
+        drawInvoiceText(canvas, if (arabic) "العميل:" else "Customer:", 38f, 38f + label.measureText(if (arabic) "Customer:" else "Customer:"), 121f, label)
+        drawInvoiceText(canvas, customer.ifBlank { "—" }.take(36), 84f, 360f, 121f, value)
+        if (customerPhone.isNotBlank()) {
+            val phoneLabel = if (arabic) "الهاتف:" else "Phone:"
+            drawInvoiceText(canvas, phoneLabel, 38f, if (arabic) 82f else 72f, 143f, label)
+            drawInvoiceText(canvas, customerPhone.take(28), 72f, 360f, 143f, p)
+        }
+        if (customerAddress.isNotBlank()) {
+            val addressLabel = if (arabic) "العنوان:" else "Address:"
+            drawInvoiceText(canvas, addressLabel, 38f, if (arabic) 82f else 78f, 165f, label)
+            drawInvoiceText(canvas, customerAddress.take(40), 78f, 360f, 165f, p)
+        }
+
+        // Invoice number and date remain in the right-hand information column.
+        val invoiceNo = currentInvoiceNo.ifBlank { "AN-${System.currentTimeMillis().toString().takeLast(6)}" }
+        drawInvoiceText(canvas, if (arabic) "رقم الفاتورة" else "INVOICE NO.", 390f, 559f, 121f, label)
+        canvas.drawText(invoiceNo, 390f, 138f, value)
+        drawInvoiceText(canvas, if (arabic) "التاريخ" else "DATE", 390f, 559f, 154f, label)
+        canvas.drawText(invoiceDate, 390f, 170f, value)
+
+        // Product table: five columns with the available width redistributed.
+        canvas.drawRect(left, top, xs.last(), top + headerH, paint(darkBlue, 9f, true).apply { style = Paint.Style.FILL })
+        val headers = if (arabic) listOf("#", "المنتج", "الكمية", "السعر (د.ك)", "الإجمالي (د.ك)")
+            else listOf("#", "Product", "Qty", "Price (KWD)", "Total (KWD)")
+        headers.forEachIndexed { i, h ->
+            drawInvoiceText(canvas, h, xs[i], xs[i + 1], top + 18f, white, Layout.Alignment.ALIGN_CENTER)
+        }
+        // Table cells and alternating row fills.
+        var rowTop = top + headerH
+        for (r in 0 until rowCount) {
+            val y1 = rowTop
+            val y2 = y1 + rowHeights[r]
+            if (r % 2 == 1) canvas.drawRect(left, y1, xs.last(), y2, paint(lightBlue, 1f).apply { style = Paint.Style.FILL })
+            rowTop = y2
+        }
+        // Place the logo above row fills so its faint mark remains visible through the table,
+        // while text and grid lines are still drawn on top for readability.
+        drawInvoiceLogoWatermark(canvas, pageWidth.toFloat())
+        // Row data.
+        var currentRowTop = top + headerH
+        lines.take(rowCount).forEachIndexed { i, item ->
+            val rowHeight = rowHeights[i]
+            val metrics = productPaint.fontMetrics
+            val textBlockHeight = productRows[i].first.size * (metrics.descent - metrics.ascent)
+            val firstBaseline = currentRowTop + (rowHeight - textBlockHeight) / 2f - metrics.ascent
+            val baseline = currentRowTop + rowHeight / 2f + (p.descent() - p.ascent()) / 2f
+            drawInvoiceText(canvas, "${i + 1}", xs[0], xs[1], baseline, p, Layout.Alignment.ALIGN_CENTER)
+            productRows[i].first.forEachIndexed { lineIndex, rowText ->
+                drawInvoiceText(canvas, rowText, xs[1] + 6f, xs[2] - 6f,
+                    firstBaseline + lineIndex * (metrics.descent - metrics.ascent), productPaint)
+            }
+            drawInvoiceText(canvas, "${item.qty}", xs[2], xs[3], baseline, p, Layout.Alignment.ALIGN_CENTER)
+            canvas.drawText(money(item.price), xs[3] + 7f, baseline, paint(textBlue, 7.7f))
+            canvas.drawText(money(item.qty * item.price), xs[4] + 7f, baseline, paint(textBlue, 7.7f))
+            currentRowTop += rowHeight
+        }
+        // Grid.
+        for (i in xs.indices) canvas.drawLine(xs[i], top, xs[i], tableBottom, line)
+        canvas.drawLine(left, top, xs.last(), top, line)
+        canvas.drawLine(left, top + headerH, xs.last(), top + headerH, line)
+        var gridY = top + headerH
+        for (r in 1..rowCount) {
+            gridY += rowHeights[r - 1]
+            val yy = gridY
+            canvas.drawLine(left, yy, xs.last(), yy, thin)
+        }
+        canvas.drawLine(left, tableBottom, xs.last(), tableBottom, line)
+
+        // Notes on lower left and totals on lower right.
+        val subtotal = lines.sumOf { it.qty * it.price }
+        val discountAmount = subtotal * discountPercent / 100.0
+        val afterDiscount = subtotal - discountAmount
+        val grandTotal = afterDiscount + serviceCharge.coerceAtLeast(0.0)
+
+        canvas.drawCircle(45f, totalsTop + 25f, 8f, paint(blue, 8f, true))
+        canvas.drawText("i", 42.5f, totalsTop + 28f, paint(Color.WHITE, 10f, true))
+        drawInvoiceText(canvas, if (arabic) "ملاحظات:" else "Notes:", 62f, 320f,
+            totalsTop + 23f, paint(blue, 9f, true))
+        drawInvoiceText(canvas, if (arabic) "شكراً لثقتكم بنا" else "Thank you for your business!", 62f, 320f,
+            totalsTop + 41f, paint(textBlue, 8.5f))
+
+        val tx = 346f
+        val tw = 221f
+        val rh = 20f
+        val totalRows = if (arabic) listOf(
+            "المجموع الفرعي" to money(subtotal),
+            "الخصم (${money(discountPercent)}%)" to money(discountAmount),
+            "رسوم الخدمة" to money(serviceCharge),
+            "الإجمالي النهائي" to "${currency} ${money(grandTotal)}"
+        ) else listOf(
+            "Subtotal" to money(subtotal),
+            "Discount (${money(discountPercent)}%)" to money(discountAmount),
+            "Service Charges" to money(serviceCharge),
+            "Grand Total" to "${currency} ${money(grandTotal)}"
+        )
+        totalRows.forEachIndexed { i, pair ->
+            val yy = totalsTop + i * rh
+            val fill = if (i == totalRows.lastIndex) paleBlue else Color.WHITE
+            canvas.drawRect(tx, yy, tx + tw, yy + rh, paint(fill, 1f).apply { style = Paint.Style.FILL })
+            canvas.drawRect(tx, yy, tx + tw, yy + rh, line)
+            canvas.drawLine(tx + 125f, yy, tx + 125f, yy + rh, line)
+            val isTotal = i == totalRows.lastIndex
+            drawInvoiceText(canvas, pair.first, tx + 8f, tx + 125f - 8f, yy + 13.5f,
+                paint(textBlue, if (isTotal) 9.2f else 8.5f, isTotal))
+            val amountPaint = paint(textBlue, if (isTotal) 9.2f else 8.5f, true)
+            val amountWidth = amountPaint.measureText(pair.second)
+            canvas.drawText(pair.second, tx + tw - amountWidth - 7f, yy + 13.5f, amountPaint)
+        }
+
+        canvas.drawLine(28f, footerY, 567f, footerY, thin)
+        val footer = if (arabic) "AL NAJMA  •  AL JAHRA  •  حلول الشبكات والأمن" else
+            "AL NAJMA  •  AL JAHRA  •  NETWORKING & SECURITY SOLUTIONS"
+        drawInvoiceText(canvas, footer, 42f, 553f, footerY + 14f, small)
+
+        doc.finishPage(page)
+        val dir = File(cacheDir, "shared").apply { mkdirs() }
+        val file = File(dir, "AL_Najma_Invoice_${System.currentTimeMillis()}${if (arabic) "_ar" else ""}.pdf")
+        try {
+            FileOutputStream(file).use { doc.writeTo(it) }
+            doc.close()
+            if (saveRecord) {
+                val existingId = editingInvoiceId
+                if (existingId == null) {
+                    editingInvoiceId = db.saveInvoice(currentInvoiceNo, customer, invoiceDate, customerPhone,
+                        customerAddress, phone1, phone2, currency, lines, serviceCharge, discountPercent, file.absolutePath)
+                } else {
+                    db.updateInvoice(existingId, currentInvoiceNo, customer, invoiceDate, customerPhone,
+                        customerAddress, phone1, phone2, currency, lines, serviceCharge, discountPercent, file.absolutePath)
+                }
+            }
+            showInvoicePreview(file, arabic)
+        } catch (e: Exception) {
+            doc.close(); toast("PDF export failed: ${e.message}")
+        }
+    }
+
+    private fun showInvoicePreview(file: File, arabic: Boolean = false) {
+        try {
+            val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            val renderer = PdfRenderer(descriptor)
+            val page = renderer.openPage(0)
+            val scale = 2
+            val preview = android.graphics.Bitmap.createBitmap(
+                page.width * scale, page.height * scale, android.graphics.Bitmap.Config.ARGB_8888
+            )
+            page.render(preview, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            page.close()
+            renderer.close()
+            descriptor.close()
+
+            val image = ImageView(this).apply {
+                setImageBitmap(preview)
+                adjustViewBounds = true
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+            val scroll = ScrollView(this).apply {
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                addView(image, FrameLayout.LayoutParams(-1, -2))
+            }
+            val dialog = AlertDialog.Builder(this)
+                .setTitle(if (arabic) "معاينة الفاتورة" else "Invoice preview")
+                .setView(scroll)
+                .setPositiveButton("Share PDF") { _, _ -> sharePdf(file) }
+                .setNegativeButton("Close", null)
+                .create()
+            dialog.setOnDismissListener {
+                image.setImageDrawable(null)
+                preview.recycle()
+            }
+            dialog.show()
+        } catch (e: Exception) {
+            toast("Invoice saved, but preview could not be opened: ${e.message}")
+            sharePdf(file)
+        }
+    }
+
+    private fun sharePdf(file: File) {
+        val uri: Uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"; putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "AL Najma quotation / invoice")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(intent, "Share AL Najma PDF"))
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        try {
+            when (requestCode) {
+                importCatalogueRequest -> {
+                    val json = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        ?: error("Could not read the selected catalogue file.")
+                    val (added, updated) = db.importCatalogueJson(json)
+                    saveCatalogueSyncTime()
+                    toast("Catalogue merged: $added added, $updated updated.")
+                    showCatalogues()
+                }
+                exportCatalogueRequest -> {
+                    contentResolver.openOutputStream(uri, "wt")?.bufferedWriter()?.use { it.write(db.exportCatalogueJson()) }
+                        ?: error("Could not write the selected catalogue file.")
+                    saveCatalogueSyncTime()
+                    toast("Catalogue exported. Move this JSON file to another AL Najma device to sync it.")
+                    showCatalogues()
+                }
+            }
+        } catch (e: Exception) {
+            AlertDialog.Builder(this).setTitle("Catalogue sync failed")
+                .setMessage(e.localizedMessage ?: "The selected file could not be processed.")
+                .setPositiveButton("OK", null).show()
+        }
+    }
+
+    private fun saveCatalogueSyncTime() {
+        getSharedPreferences("catalogue_sync", MODE_PRIVATE).edit()
+            .putLong("last_sync", System.currentTimeMillis()).apply()
+    }
+
+    private fun pickCatalogueToImport() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
+        }, importCatalogueRequest)
+    }
+
+    private fun pickCatalogueExportLocation() {
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE); type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, "al_najma_catalogue.json")
+        }, exportCatalogueRequest)
+    }
+
+    private fun showCatalogues() {
+        base("Catalogue Manager")
+        val intro = card()
+        intro.addView(text("Sync catalogues across AL Najma devices", 17f, navy, true))
+        intro.addView(text("Export your complete inventory as JSON, then open that file on another device to merge products, descriptions, source links, and KWD prices. Choose a shared Drive folder or transfer the file between devices.", 12f, muted))
+        addCard(intro)
+        val sync = card()
+        sync.addView(text("Catalogue file sync", 17f, navy, true))
+        sync.addView(button("Export catalogue JSON") { pickCatalogueExportLocation() })
+        sync.addView(button("Import / merge catalogue JSON") { pickCatalogueToImport() })
+        sync.addView(text("Imports merge by brand and model. Matching entries update their details and prices; items missing from the file stay in inventory.", 12f, muted))
+        addCard(sync)
+        val bundled = card()
+        bundled.addView(text("Bundled catalogue update", 17f, navy, true))
+        bundled.addView(text("Refresh the products included with this app build. This does not automatically download manufacturer catalogues.", 12f, muted))
+        bundled.addView(button("Refresh bundled products") {
+            val result = db.importDemo(this)
+            saveCatalogueSyncTime()
+            toast(result)
+            showCatalogues()
+        })
+        bundled.addView(button("View offline inventory") { showInventory() })
+        addCard(bundled)
+        val status = card()
+        status.addView(text("Local catalogue status", 15f, navy, true))
+        status.addView(text("${db.count()} products stored locally", 13f, muted))
+        val lastSync = getSharedPreferences("catalogue_sync", MODE_PRIVATE).getLong("last_sync", 0L)
+        val lastSyncText = if (lastSync == 0L) "No file sync yet" else
+            "Last sync: ${SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date(lastSync))}"
+        status.addView(text(lastSyncText, 11f, muted))
+        addCard(status)
+    }
+
+    private fun money(v: Double) = String.format(Locale.US, "%.3f", v)
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+}

@@ -1,0 +1,4 @@
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="shared_docs" path="." />
+    <external-files-path name="documents" path="Documents/" />
+</paths>
