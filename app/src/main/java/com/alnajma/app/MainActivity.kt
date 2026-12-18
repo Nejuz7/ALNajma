@@ -310,9 +310,18 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
     fun totalSales(): Double = readableDatabase.rawQuery("SELECT COALESCE(SUM(total),0) FROM invoices", null).use { c ->
         c.moveToFirst(); c.getDouble(0)
     }
-    private fun invoiceTotal(items: List<InvoiceLine>, serviceCharge: Double, discountPercent: Double): Double {
+    private fun invoiceTotal(
+        items: List<InvoiceLine>,
+        serviceCharge: Double,
+        discountPercent: Double
+    ): Double {
         val subtotal = items.sumOf { it.qty * it.price }
-        return subtotal * (1.0 - discountPercent.coerceIn(0.0, 100.0) / 100.0) + serviceCharge.coerceAtLeast(0.0)
+        val service = serviceCharge.coerceAtLeast(0.0)
+        val grossAmount = subtotal + service
+        val discount = grossAmount *
+                discountPercent.coerceIn(0.0, 100.0) / 100.0
+
+        return grossAmount - discount
     }
     private fun invoiceValues(invoiceNo: String, customer: String, date: String, customerPhone: String,
                              address: String, phone1: String, phone2: String, currency: String,
@@ -1780,11 +1789,13 @@ class MainActivity : ComponentActivity() {
 
     private fun showBilling() {
         base(if (editingInvoiceId == null) "Create Invoice" else "Edit Invoice", dark = true)
-        if (currentInvoiceNo.isBlank()) currentInvoiceNo = "AN-${System.currentTimeMillis().toString().takeLast(6)}"
+        if (currentInvoiceNo.isBlank()) currentInvoiceNo =
+            "AN-${System.currentTimeMillis().toString().takeLast(6)}"
         val form = card()
         form.addView(text("●  Customer Details", 15f, cyan, true))
         val customerField = field("Customer name", customer)
-        val customerPhoneField = field("Customer phone", customerPhone, android.text.InputType.TYPE_CLASS_PHONE)
+        val customerPhoneField =
+            field("Customer phone", customerPhone, android.text.InputType.TYPE_CLASS_PHONE)
         val addressField = field("Customer address", customerAddress)
         fun labelled(label: String, input: View) = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1792,25 +1803,55 @@ class MainActivity : ComponentActivity() {
             addView(input, LinearLayout.LayoutParams(-1, dp(44)))
         }
         form.addView(labelled("Customer Name", customerField))
-        form.addView(labelled("Phone Number", customerPhoneField), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
-        form.addView(labelled("Address", addressField), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+        form.addView(
+            labelled("Phone Number", customerPhoneField),
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+        form.addView(
+            labelled("Address", addressField),
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
         val dateField = field("", invoiceDate)
-        val invoiceMeta = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        invoiceMeta.addView(labelled("Invoice Date", dateField), LinearLayout.LayoutParams(0, -2, 1.2f).apply { rightMargin = dp(8) })
+        val invoiceMeta = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        }
+        invoiceMeta.addView(
+            labelled("Invoice Date", dateField),
+            LinearLayout.LayoutParams(0, -2, 1.2f).apply { rightMargin = dp(8) })
         invoiceMeta.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(text("Invoice No.", 11f, Color.rgb(173, 205, 234), true))
             addView(TextView(this@MainActivity).apply {
-                text = currentInvoiceNo; textSize = 14f; setTextColor(Color.WHITE); gravity = Gravity.CENTER_VERTICAL
-                background = GradientDrawable().apply { setColor(Color.rgb(11, 36, 67)); cornerRadius = dp(9).toFloat(); setStroke(dp(1), Color.rgb(27, 91, 147)) }
+                text = currentInvoiceNo; textSize = 14f; setTextColor(Color.WHITE); gravity =
+                Gravity.CENTER_VERTICAL
+                background = GradientDrawable().apply {
+                    setColor(Color.rgb(11, 36, 67)); cornerRadius =
+                    dp(9).toFloat(); setStroke(dp(1), Color.rgb(27, 91, 147))
+                }
                 setPadding(dp(12), 0, dp(12), 0)
             }, LinearLayout.LayoutParams(-1, dp(44)))
         }, LinearLayout.LayoutParams(0, -2, 1f))
         form.addView(invoiceMeta, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
-        val discountField = field("Discount (%)", discountPercent.toString(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
-        val serviceField = field("Service charge (KWD)", if (serviceCharge == 0.0) "0.000" else serviceCharge.toString(), android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
+        val initialSubtotal = lines.sumOf { it.qty * it.price }
+        val initialGross = initialSubtotal + serviceCharge
+
+        val initialDiscountAmount =
+            initialGross * discountPercent / 100.0
+
+        val discountField = field(
+            "Discount (KWD)",
+            money(initialDiscountAmount),
+            android.text.InputType.TYPE_CLASS_NUMBER or
+                    android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+        )
+        val serviceField = field(
+            "Service charge (KWD)",
+            if (serviceCharge == 0.0) "0.000" else serviceCharge.toString(),
+            android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+        )
         val charges = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf("Discount (%)" to discountField, "Service Charge (KWD)" to serviceField).forEachIndexed { index, pair ->
+        listOf(
+            "Discount (KWD)" to discountField,
+            "Service Charge (KWD)" to serviceField
+        ).forEachIndexed { index, pair ->
             val input = labelled(pair.first, pair.second)
             charges.addView(input, LinearLayout.LayoutParams(0, -2, 1f).apply {
                 if (index < 2) rightMargin = dp(6)
@@ -1821,7 +1862,9 @@ class MainActivity : ComponentActivity() {
         addCard(form)
         val listCard = card()
         var refreshTotals: () -> Unit = {}
-        val itemsHeader = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val itemsHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        }
         itemsHeader.addView(text("Items", 16f, cyan, true), LinearLayout.LayoutParams(0, -2, 1f))
         val addItemButton = button("＋ Add Item") {}
         itemsHeader.addView(addItemButton)
@@ -1830,37 +1873,71 @@ class MainActivity : ComponentActivity() {
         listCard.addView(linesView)
         val totals = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = GradientDrawable().apply { setColor(Color.rgb(5, 24, 48)); cornerRadius = dp(12).toFloat(); setStroke(dp(1), Color.rgb(21, 77, 125)) }
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(5, 24, 48)); cornerRadius = dp(12).toFloat(); setStroke(
+                dp(1),
+                Color.rgb(21, 77, 125)
+            )
+            }
         }
-        val subtotalView = TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(190, 215, 240)) }
-        val discountView = TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(190, 215, 240)) }
-        val serviceView = TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(190, 215, 240)) }
-        val totalView = TextView(this).apply { textSize = 17f; setTextColor(cyan); typeface = Typeface.DEFAULT_BOLD }
-        listOf(subtotalView, discountView, serviceView, totalView).forEach { totals.addView(it) }
+        val subtotalView =
+            TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(190, 215, 240)) }
+        val discountView =
+            TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(190, 215, 240)) }
+        val serviceView =
+            TextView(this).apply { textSize = 12f; setTextColor(Color.rgb(190, 215, 240)) }
+        val totalView = TextView(this).apply {
+            textSize = 17f; setTextColor(cyan); typeface = Typeface.DEFAULT_BOLD
+        }
+        listOf(subtotalView, serviceView, discountView, totalView)
+            .forEach { totals.addView(it) }
         listCard.addView(totals, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         fun renderLines() {
             linesView.removeAllViews()
             lines.forEachIndexed { index, line ->
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8))
-                    background = GradientDrawable().apply { setColor(Color.rgb(7, 25, 49)); cornerRadius = dp(11).toFloat() }
+                    background = GradientDrawable().apply {
+                        setColor(Color.rgb(7, 25, 49)); cornerRadius = dp(11).toFloat()
+                    }
                 }
                 row.addView(text("${index + 1}. ${line.product.name}", 13f, Color.WHITE, true))
                 val details = invoiceProductDetails(line.product)
-                val amounts = "${line.qty} × ${money(line.price)} = ${money(line.qty * line.price)} $currency"
-                row.addView(text(listOf(details, amounts).filter { it.isNotBlank() }.joinToString("  •  "), 11f, Color.rgb(157, 180, 207)))
-                val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                actions.addView(button("Edit") { editLineDialog(line) { renderLines() } }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
-                actions.addView(button("Remove") { lines.remove(line); renderLines() }, LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) })
+                val amounts =
+                    "${line.qty} × ${money(line.price)} = ${money(line.qty * line.price)} $currency"
+                row.addView(text(listOf(details, amounts).filter { it.isNotBlank() }
+                    .joinToString("  •  "), 11f, Color.rgb(157, 180, 207)))
+                val actions = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                }
+                actions.addView(
+                    button("Edit") { editLineDialog(line) { renderLines() } },
+                    LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+                actions.addView(
+                    button("Remove") { lines.remove(line); renderLines() },
+                    LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) })
                 row.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-                linesView.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+                linesView.addView(
+                    row,
+                    LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
             }
             refreshTotals()
         }
+
         fun watchTotals(field: EditText) {
             field.addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refreshTotals() }
+                override fun beforeTextChanged(
+                    s: CharSequence?,
+                    start: Int,
+                    count: Int,
+                    after: Int
+                ) {
+                }
+
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    refreshTotals()
+                }
+
                 override fun afterTextChanged(s: Editable?) {}
             })
         }
@@ -1873,8 +1950,22 @@ class MainActivity : ComponentActivity() {
             invoiceDate = dateField.text.toString()
             customerPhone = customerPhoneField.text.toString()
             customerAddress = addressField.text.toString()
-            discountPercent = discountField.text.toString().toDoubleOrNull()?.coerceIn(0.0, 100.0) ?: 0.0
-            serviceCharge = serviceField.text.toString().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+            serviceCharge = serviceField.text.toString()
+                .toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+
+            val subtotal = lines.sumOf { it.qty * it.price }
+            val grossAmount = subtotal + serviceCharge
+
+            val discountAmount = discountField.text.toString()
+                .toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+
+            val safeDiscount = discountAmount.coerceAtMost(grossAmount)
+
+            discountPercent = if (grossAmount > 0.0) {
+                safeDiscount / grossAmount * 100.0
+            } else {
+                0.0
+            }
         }
         listCard.addView(button(if (editingInvoiceId == null) "Export PDF  ↗" else "Save corrections & export PDF  ↗") {
             syncInvoiceForm()
@@ -1892,17 +1983,41 @@ class MainActivity : ComponentActivity() {
             )
         }
         refreshTotals = {
-            discountPercent = discountField.text.toString().toDoubleOrNull()?.coerceIn(0.0, 100.0) ?: 0.0
-            serviceCharge = serviceField.text.toString().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+            serviceCharge = serviceField.text.toString()
+                .toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+
             val subtotal = lines.sumOf { it.qty * it.price }
-            val discountAmount = subtotal * discountPercent / 100.0
-            val charge = serviceCharge
-            subtotalView.text = "Subtotal                         ${money(subtotal)} $currency"
-            discountView.text = "Discount (${money(discountPercent)}%)    −${money(discountAmount)} $currency"
-            serviceView.text = "Service charges               ${money(charge)} $currency"
-            totalView.text = "Grand Total                    ${money(subtotal - discountAmount + charge)} $currency"
+            val grossAmount = subtotal + serviceCharge
+
+            val discountAmount = discountField.text.toString()
+                .toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+
+            val safeDiscount = discountAmount.coerceAtMost(grossAmount)
+
+            discountPercent = if (grossAmount > 0.0) {
+                safeDiscount / grossAmount * 100.0
+            } else {
+                0.0
+            }
+
+            val grandTotal = grossAmount - safeDiscount
+
+            subtotalView.text =
+                "Subtotal                         ${money(subtotal)} $currency"
+
+            serviceView.text =
+                "Service charges               ${money(serviceCharge)} $currency"
+
+            discountView.text =
+                "Discount (${String.format(Locale.US, "%.3f", discountPercent)}%)    −${
+                    money(
+                        safeDiscount
+                    )
+                } $currency"
+
+            totalView.text =
+                "Grand Total                    ${money(grandTotal)} $currency"
         }
-        renderLines()
         refreshTotals()
     }
 
@@ -2535,10 +2650,11 @@ class MainActivity : ComponentActivity() {
 
         if (pageIndex == pageRanges.lastIndex) {
         // Notes on lower left and totals on lower right, on the final page only.
-        val subtotal = lines.sumOf { it.qty * it.price }
-        val discountAmount = subtotal * discountPercent / 100.0
-        val afterDiscount = subtotal - discountAmount
-        val grandTotal = afterDiscount + serviceCharge.coerceAtLeast(0.0)
+            val subtotal = lines.sumOf { it.qty * it.price }
+            val service = serviceCharge.coerceAtLeast(0.0)
+            val grossAmount = subtotal + service
+            val discountAmount = grossAmount * discountPercent / 100.0
+            val grandTotal = grossAmount - discountAmount
 
         canvas.drawCircle(45f, totalsTop + 25f, 8f, paint(blue, 8f, true))
         canvas.drawText("i", 42.5f, totalsTop + 28f, paint(Color.WHITE, 10f, true))
@@ -2550,17 +2666,17 @@ class MainActivity : ComponentActivity() {
         val tx = 346f
         val tw = 221f
         val rh = 20f
-        val totalRows = if (arabic) listOf(
-            "المجموع الفرعي" to money(subtotal),
-            "الخصم (${money(discountPercent)}%)" to money(discountAmount),
-            "رسوم الخدمة" to money(serviceCharge),
-            "الإجمالي النهائي" to "${currency} ${money(grandTotal)}"
-        ) else listOf(
-            "Gross Amount" to money(subtotal),
-            "Discount (${money(discountPercent)}%)" to money(discountAmount),
-            "Service Charge" to money(serviceCharge),
-            "Total Amount" to "${currency} ${money(grandTotal)}"
-        )
+            val totalRows = if (arabic) listOf(
+                "المجموع الفرعي" to money(subtotal),
+                "رسوم الخدمة" to money(service),
+                "الخصم (${String.format(Locale.US, "%.3f", discountPercent)}%)" to money(discountAmount),
+                "الإجمالي النهائي" to "${currency} ${money(grandTotal)}"
+            ) else listOf(
+                "Subtotal" to money(subtotal),
+                "Service Charges" to money(service),
+                "Discount (${String.format(Locale.US, "%.3f", discountPercent)}%)" to money(discountAmount),
+                "Grand Total" to "${currency} ${money(grandTotal)}"
+            )
         val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = android.graphics.LinearGradient(tx, totalsTop, tx + tw, totalsTop + rh * 3,
                 Color.rgb(0, 139, 222), Color.rgb(0, 193, 231), android.graphics.Shader.TileMode.CLAMP)
@@ -2606,7 +2722,21 @@ class MainActivity : ComponentActivity() {
         doc.finishPage(page)
         }
         val dir = File(cacheDir, "shared").apply { mkdirs() }
-        val file = File(dir, "AL_Najma_Invoice_${System.currentTimeMillis()}${if (arabic) "_ar" else ""}.pdf")
+        val safeCustomer = customer.trim()
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .replace(Regex("\\s+"), "_")
+            .ifBlank { "Customer" }
+
+        val safeInvoiceNo = currentInvoiceNo.trim()
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .ifBlank { "Invoice" }
+
+        val languageSuffix = if (arabic) "_AR" else ""
+
+        val file = File(
+            dir,
+            "${safeCustomer}_${safeInvoiceNo}${languageSuffix}.pdf"
+        )
         try {
             FileOutputStream(file).use { doc.writeTo(it) }
             doc.close()
