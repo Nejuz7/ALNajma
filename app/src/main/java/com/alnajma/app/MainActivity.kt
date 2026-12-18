@@ -673,18 +673,110 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun bottomNavigation(): LinearLayout = LinearLayout(this).apply {
-        setBackgroundColor(navy); orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
-        listOf("Home", "Calculator", "Billing", "Inventory", "Catalogues").forEach { label ->
-            val b = Button(this@MainActivity).apply {
-                text = label; textSize = 9f; isAllCaps = false; setTextColor(Color.WHITE)
-                setPadding(2, 4, 2, 4); minWidth = 0
-                background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
-                setOnClickListener { when (label) {
-                    "Home" -> showHome(); "Calculator" -> showCalculator(); "Billing" -> showBilling()
-                    "Inventory" -> showInventory(); else -> showCatalogues()
-                } }
+        setBackgroundColor(Color.rgb(3, 14, 31)); orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+        val destinations = listOf(
+            Triple("Home", "home", { showHome() }),
+            Triple("Calculator", "calculator", { showCalculator() }),
+            Triple("Billing", "receipt", { showBilling() }),
+            Triple("Inventory", "boxes", { showInventory() }),
+            Triple("Catalogues", "grid", { showCatalogues() })
+        )
+        val selected = when {
+            activeScreen.equals("Home", ignoreCase = true) -> "Home"
+            activeScreen.contains("Calculator", ignoreCase = true) -> "Calculator"
+            activeScreen.contains("Billing", ignoreCase = true) || activeScreen.contains("Invoice", ignoreCase = true) -> "Billing"
+            activeScreen.contains("Inventory", ignoreCase = true) -> "Inventory"
+            activeScreen.contains("Catalogue", ignoreCase = true) || activeScreen.contains("Catalog", ignoreCase = true) -> "Catalogues"
+            else -> "Home"
+        }
+        destinations.forEach { (label, symbol, action) ->
+            val chosen = label == selected
+            val color = if (chosen) cyan else Color.rgb(137, 161, 190)
+            val item = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                isSelected = chosen
+                contentDescription = label
+                setPadding(dp(2), dp(3), dp(2), dp(2))
+                addView(BottomNavIconView(symbol, color), LinearLayout.LayoutParams(dp(23), dp(23)))
+                addView(TextView(this@MainActivity).apply {
+                    text = label
+                    textSize = 9f
+                    setTextColor(color)
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    includeFontPadding = false
+                    setPadding(0, dp(2), 0, 0)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                })
+                setOnClickListener { action() }
             }
-            addView(b, LinearLayout.LayoutParams(0, -1, 1f))
+            addView(item, LinearLayout.LayoutParams(0, -1, 1f))
+        }
+    }
+
+    private inner class BottomNavIconView(private val symbol: String, private val tint: Int) : View(this@MainActivity) {
+        private val homeRoof = Path().apply { moveTo(3f, 10.5f); lineTo(12f, 3f); lineTo(21f, 10.5f) }
+        private val receiptShape = Path().apply {
+            moveTo(6f, 2.5f); lineTo(18f, 2.5f); lineTo(18f, 21.5f)
+            lineTo(15f, 19.5f); lineTo(12f, 21.5f); lineTo(9f, 19.5f)
+            lineTo(6f, 21.5f); close()
+        }
+        private val packageTop = Path().apply { moveTo(12f, 3f); lineTo(21f, 7.5f); lineTo(12f, 12f); lineTo(3f, 7.5f); close() }
+        private val packageLeft = Path().apply { moveTo(3f, 7.5f); lineTo(3f, 17f); lineTo(12f, 21f); lineTo(12f, 12f) }
+        private val packageRight = Path().apply { moveTo(21f, 7.5f); lineTo(21f, 17f); lineTo(12f, 21f) }
+        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = tint
+            style = Paint.Style.STROKE
+            strokeWidth = 1.9f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val unit = minOf(width, height).toFloat() / 24f
+            val save = canvas.save()
+            canvas.translate((width - 24f * unit) / 2f, (height - 24f * unit) / 2f)
+            canvas.scale(unit, unit)
+            when (symbol) {
+                "home" -> {
+                    canvas.drawPath(homeRoof, stroke)
+                    canvas.drawRoundRect(5f, 9.5f, 19f, 21f, 1.5f, 1.5f, stroke)
+                    canvas.drawRoundRect(10f, 14f, 14f, 21f, 1f, 1f, stroke)
+                }
+                "calculator" -> {
+                    canvas.drawRoundRect(5f, 2.5f, 19f, 21.5f, 2f, 2f, stroke)
+                    canvas.drawRoundRect(8f, 5.5f, 16f, 9f, 0.7f, 0.7f, stroke)
+                    for (row in 0..2) for (col in 0..2) {
+                        val x = 8f + col * 4f
+                        val y = 12f + row * 3f
+                        canvas.drawRoundRect(x, y, x + 1.6f, y + 1.6f, 0.4f, 0.4f, stroke)
+                    }
+                }
+                "receipt" -> {
+                    canvas.drawPath(receiptShape, stroke)
+                    canvas.drawLine(9f, 8f, 15f, 8f, stroke)
+                    canvas.drawLine(9f, 12f, 15f, 12f, stroke)
+                    canvas.drawLine(9f, 16f, 13f, 16f, stroke)
+                }
+                "boxes" -> {
+                    canvas.drawPath(packageTop, stroke)
+                    canvas.drawPath(packageLeft, stroke)
+                    canvas.drawPath(packageRight, stroke)
+                    canvas.drawLine(12f, 3f, 12f, 12f, stroke)
+                }
+                "grid" -> {
+                    for (row in 0..1) for (col in 0..1) {
+                        val x = 3.5f + col * 9f
+                        val y = 3.5f + row * 9f
+                        canvas.drawRoundRect(x, y, x + 7f, y + 7f, 1.3f, 1.3f, stroke)
+                    }
+                }
+            }
+            canvas.restoreToCount(save)
         }
     }
 

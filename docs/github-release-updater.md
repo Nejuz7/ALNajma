@@ -11,7 +11,7 @@ Configure these GitHub Actions repository secrets with the **existing production
 - `ALNAJMA_RELEASE_KEY_ALIAS`
 - `ALNAJMA_RELEASE_KEY_PASSWORD`
 
-Do not commit the keystore or passwords. Run **Actions → Publish AL NAJMA GitHub Release → Run workflow** with a strictly increasing numeric `version_code`, a `version_name`, and release notes. The workflow rejects a release that does not exceed both the project baseline and latest published metadata, signs with the configured existing key, verifies the application ID/version/certificate, and publishes an APK, SHA-256 file, and metadata JSON as release assets. Release tags use `v<versionName>`.
+Do not commit the keystore or passwords. Run **Actions → Publish AL NAJMA GitHub Release → Run workflow** with a numeric `version_code` at least equal to the project baseline and greater than the latest published release, a `version_name`, and release notes. The workflow signs with the configured existing key, verifies the application ID/version/certificate, and publishes an APK, SHA-256 file, and metadata JSON as release assets. Release tags use `v<versionName>`.
 
 The app requires these metadata fields:
 

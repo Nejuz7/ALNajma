@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prepare the first official 1.0.0 version with versionCode 4, preserving package ID and SQLite schema version.
+- Replace the bottom text-only navigation with evenly spaced cyan-highlighted vector icons and compact labels for all five existing destinations.
 - Replace the Supabase updater with public GitHub Releases checks, numeric version comparisons, SHA-256 and signer verification, DownloadManager progress, and the standard Android installer.
 - Add a GitHub Actions release workflow that signs with the existing production key and publishes the APK, checksum, and release metadata to GitHub Releases.
 - Document GitHub Release publishing configuration; release updates remain unavailable until the first public signed release is published.

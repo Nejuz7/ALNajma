@@ -56,9 +56,8 @@ jobs:
             [[ -n "$metadata_url" ]] || { echo 'Latest release is missing release-metadata.json'; exit 1; }
             latest_code="$(curl --fail --silent --show-error "$metadata_url" | jq -er '.versionCode | numbers')"
           fi
-          minimum_code="$project_code"
-          (( latest_code > minimum_code )) && minimum_code="$latest_code"
-          (( INPUT_VERSION_CODE > minimum_code )) || { echo "version_code must exceed project/latest published versionCode ($minimum_code)"; exit 1; }
+          (( INPUT_VERSION_CODE >= project_code )) || { echo "version_code must be at least the project baseline ($project_code)"; exit 1; }
+          (( INPUT_VERSION_CODE > latest_code )) || { echo "version_code must exceed the latest published versionCode ($latest_code)"; exit 1; }
           release_tag="v${INPUT_VERSION_NAME}"
           if gh release view "$release_tag" >/dev/null 2>&1; then echo "Release $release_tag already exists"; exit 1; fi
           for name in ALNAJMA_RELEASE_KEYSTORE_BASE64 ALNAJMA_RELEASE_STORE_PASSWORD ALNAJMA_RELEASE_KEY_ALIAS ALNAJMA_RELEASE_KEY_PASSWORD; do

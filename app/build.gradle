@@ -3,8 +3,8 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
-def releaseVersionCode = providers.gradleProperty('alnajmaVersionCode').getOrElse('3').toInteger()
-def releaseVersionName = providers.gradleProperty('alnajmaVersionName').getOrElse('0.3')
+def releaseVersionCode = providers.gradleProperty('alnajmaVersionCode').getOrElse('4').toInteger()
+def releaseVersionName = providers.gradleProperty('alnajmaVersionName').getOrElse('1.0.0')
 def releaseKeystore = System.getenv('ALNAJMA_RELEASE_KEYSTORE') ?: "${buildDir}/missing-production-keystore.jks"
 def releaseStorePassword = System.getenv('ALNAJMA_RELEASE_STORE_PASSWORD') ?: ''
 def releaseKeyAlias = System.getenv('ALNAJMA_RELEASE_KEY_ALIAS') ?: ''
