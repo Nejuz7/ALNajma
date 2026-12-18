@@ -7,9 +7,6 @@ local.properties
 
 # Log/OS Files
 *.log
-supabase/.env
-supabase/.env.local
-supabase/.temp/
 
 # Android Studio generated files and folders
 captures/

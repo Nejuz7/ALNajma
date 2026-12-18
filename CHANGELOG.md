@@ -2,16 +2,16 @@
 
 ## Unreleased
 
-- Implement an authenticated private update client with Android Keystore-encrypted session tokens, release checks, checksum and signer verification, download progress, and the standard Android package installer.
-- Add Supabase private release metadata/storage migration, a two-user allowlisted release Edge Function, and a GitHub Actions workflow that signs, verifies, and publishes increasing release versions.
-- Document required Supabase and GitHub secrets; the updater remains unavailable until the private backend, two account IDs, and the existing production signing key are configured.
+- Replace the Supabase updater with public GitHub Releases checks, numeric version comparisons, SHA-256 and signer verification, DownloadManager progress, and the standard Android installer.
+- Add a GitHub Actions release workflow that signs with the existing production key and publishes the APK, checksum, and release metadata to GitHub Releases.
+- Document GitHub Release publishing configuration; release updates remain unavailable until the first public signed release is published.
 - Apply the Home header and bottom-navigation status/navigation/cutout insets once using edge-to-edge WindowInsets, keeping Settings accessible below the system status bar.
 - Replace the four invoice footer placeholders with custom networking switch, video intercom, CCTV camera and SMATV dish illustrations; add matching SVG source assets while rendering scalable Canvas vectors in English and Arabic PDFs.
 - Visually inspect the Settings target and one-item English and Arabic PDF footers on the API 37 emulator; install the debug update on Nothing A069P (its display was locked during visual review).
 - Use the approved italic AL NAJMA invoice wordmark and arrange company contacts, customer details and invoice metadata in the approved three-section header.
 - Add compact bilingual invoice footers with four service icons and RTL-aware Arabic ordering; replace the English satellite label with SMATV.
 - Restore the cyan-to-blue totals panel with a navy final-total row and keep tax/VAT out of invoice totals.
-- Add a home-toolbar Settings screen with installed version, update status, last-check tracking and release-notes placeholder; keep update checks unavailable until private backend configuration is supplied.
+- Add a home-toolbar Settings screen with installed version, update status, last-check tracking and release notes.
 - Verify the corrected one-item English and Arabic invoice PDFs on the API 37 emulator, and install/update the debug APK on the API 37 emulator and Nothing A069P.
 - Preserve missing inventory purchase/selling prices as SQL NULL and allow optional model and description without changing database version 6.
 - Require a valid per-invoice unit price for invoice items and prevent blank prices from being treated as zero.

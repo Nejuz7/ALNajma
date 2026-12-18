@@ -1,0 +1,139 @@
+name: Publish AL NAJMA GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: Increasing Android versionCode
+        required: true
+        type: string
+      version_name:
+        description: Android versionName (release tag will be v<versionName>)
+        required: true
+        type: string
+      release_notes:
+        description: Notes shown in GitHub and in the app
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Validate version and configure existing signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          ALNAJMA_RELEASE_KEYSTORE_BASE64: ${{ secrets.ALNAJMA_RELEASE_KEYSTORE_BASE64 }}
+          ALNAJMA_RELEASE_STORE_PASSWORD: ${{ secrets.ALNAJMA_RELEASE_STORE_PASSWORD }}
+          ALNAJMA_RELEASE_KEY_ALIAS: ${{ secrets.ALNAJMA_RELEASE_KEY_ALIAS }}
+          ALNAJMA_RELEASE_KEY_PASSWORD: ${{ secrets.ALNAJMA_RELEASE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_VERSION_CODE" =~ ^[1-9][0-9]*$ ]] || { echo 'version_code must be a positive integer'; exit 1; }
+          [[ "$INPUT_VERSION_NAME" =~ ^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$ ]] || { echo 'version_name contains unsupported characters'; exit 1; }
+          project_code="$(sed -nE "s/.*getOrElse\('([0-9]+)'\).*/\1/p" app/build.gradle | head -n1)"
+          [[ -n "$project_code" ]] || project_code=0
+          latest_code=0
+          latest_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+          if [[ -n "$latest_tag" ]]; then
+            metadata_url="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.assets[] | select(.name == "release-metadata.json") | .browser_download_url' | head -n1)"
+            [[ -n "$metadata_url" ]] || { echo 'Latest release is missing release-metadata.json'; exit 1; }
+            latest_code="$(curl --fail --silent --show-error "$metadata_url" | jq -er '.versionCode | numbers')"
+          fi
+          minimum_code="$project_code"
+          (( latest_code > minimum_code )) && minimum_code="$latest_code"
+          (( INPUT_VERSION_CODE > minimum_code )) || { echo "version_code must exceed project/latest published versionCode ($minimum_code)"; exit 1; }
+          release_tag="v${INPUT_VERSION_NAME}"
+          if gh release view "$release_tag" >/dev/null 2>&1; then echo "Release $release_tag already exists"; exit 1; fi
+          for name in ALNAJMA_RELEASE_KEYSTORE_BASE64 ALNAJMA_RELEASE_STORE_PASSWORD ALNAJMA_RELEASE_KEY_ALIAS ALNAJMA_RELEASE_KEY_PASSWORD; do
+            [[ -n "${!name}" ]] || { echo "Required GitHub secret is missing: $name"; exit 1; }
+          done
+          printf '%s' "$ALNAJMA_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/alnajma-production.jks"
+          chmod 600 "$RUNNER_TEMP/alnajma-production.jks"
+          {
+            echo "ALNAJMA_RELEASE_KEYSTORE=$RUNNER_TEMP/alnajma-production.jks"
+            echo "ALNAJMA_RELEASE_STORE_PASSWORD=$ALNAJMA_RELEASE_STORE_PASSWORD"
+            echo "ALNAJMA_RELEASE_KEY_ALIAS=$ALNAJMA_RELEASE_KEY_ALIAS"
+            echo "ALNAJMA_RELEASE_KEY_PASSWORD=$ALNAJMA_RELEASE_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$release_tag" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK
+        env:
+          RELEASE_VERSION_CODE: ${{ inputs.version_code }}
+          RELEASE_VERSION_NAME: ${{ inputs.version_name }}
+        run: >-
+          ./gradlew --no-daemon :app:assembleRelease
+          -PalnajmaVersionCode="$RELEASE_VERSION_CODE"
+          -PalnajmaVersionName="$RELEASE_VERSION_NAME"
+
+      - name: Add Android verification tools to PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          test -n "$build_tools"
+          echo "$build_tools" >> "$GITHUB_PATH"
+
+      - name: Verify APK and create release metadata
+        env:
+          RELEASE_VERSION_CODE: ${{ inputs.version_code }}
+          RELEASE_VERSION_NAME: ${{ inputs.version_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk='app/build/outputs/apk/release/app-release.apk'
+          test -s "$apk"
+          apksigner verify --verbose "$apk"
+          [[ "$(apkanalyzer manifest application-id "$apk")" == 'com.alnajma.app' ]] || { echo 'Unexpected APK application ID'; exit 1; }
+          [[ "$(apkanalyzer manifest version-code "$apk")" == "$RELEASE_VERSION_CODE" ]] || { echo 'APK versionCode does not match input'; exit 1; }
+          [[ "$(apkanalyzer manifest version-name "$apk")" == "$RELEASE_VERSION_NAME" ]] || { echo 'APK versionName does not match input'; exit 1; }
+          certificate_sha256="$(apksigner verify --print-certs "$apk" | awk -F': ' '/certificate SHA-256 digest:/ {print $NF; exit}' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          [[ "$certificate_sha256" == 'b17131ff3276c9a56703c5acff8c8af0d5318413e22a1abdafda9853be154eba' ]] || { echo 'APK was not signed with the existing AL NAJMA production certificate'; exit 1; }
+          apk_name="al-najma-${RELEASE_VERSION_NAME}.apk"
+          checksum_name="${apk_name}.sha256"
+          cp "$apk" "$apk_name"
+          sha256sum "$apk_name" > "$checksum_name"
+          digest="$(sha256sum "$apk_name" | awk '{print $1}')"
+          jq -n \
+            --arg applicationId 'com.alnajma.app' \
+            --argjson versionCode "$RELEASE_VERSION_CODE" \
+            --arg versionName "$RELEASE_VERSION_NAME" \
+            --arg apkAssetName "$apk_name" \
+            --arg checksumAssetName "$checksum_name" \
+            --arg sha256 "$digest" \
+            --arg signingCertificateSha256 "$certificate_sha256" \
+            '{applicationId:$applicationId,versionCode:$versionCode,versionName:$versionName,apkAssetName:$apkAssetName,checksumAssetName:$checksumAssetName,sha256:$sha256,signingCertificateSha256:$signingCertificateSha256,mandatory:false}' \
+            > release-metadata.json
+
+      - name: Publish public GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION_NAME: ${{ inputs.version_name }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$RELEASE_NOTES" > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$RELEASE_TAG" \
+            --title "AL NAJMA $RELEASE_VERSION_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "al-najma-${RELEASE_VERSION_NAME}.apk" \
+            "al-najma-${RELEASE_VERSION_NAME}.apk.sha256" \
+            release-metadata.json

@@ -1,6 +1,7 @@
 package com.alnajma.app
 
 import android.app.AlertDialog
+import android.app.DownloadManager
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.pm.Signature
@@ -19,6 +20,7 @@ import android.os.Bundle
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.Settings
@@ -47,6 +49,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
@@ -75,7 +78,6 @@ data class SavedInvoice(
 // This is the SQLite schema version; it is independent of Gradle's app versionCode.
 private const val ALNAJMA_DATABASE_VERSION = 6
 private const val UPDATE_LOG_TAG = "ALNajmaUpdates"
-private const val TOKEN_REFRESH_MARGIN_MS = 60_000L
 
 class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "alnajma.db", null, ALNAJMA_DATABASE_VERSION) {
     override fun onCreate(db: android.database.sqlite.SQLiteDatabase) {
@@ -472,17 +474,47 @@ class MainActivity : ComponentActivity() {
     private val installApkRequest = 7404
     private val updateExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val updateVault by lazy { UpdateTokenVault(this) }
     private var updateStatusView: TextView? = null
     private var latestVersionView: TextView? = null
-    private var lastSuccessfulCheckView: TextView? = null
+    private var lastCheckedView: TextView? = null
     private var releaseNotesView: TextView? = null
     private var updateProgressView: ProgressBar? = null
     private var updateActionButton: Button? = null
-    private var availableRelease: PrivateRelease? = null
+    private var availableRelease: GitHubRelease? = null
     private var verifiedUpdateFile: File? = null
     private var installedVersionCode = 0L
     private var updateBusy = false
+    private var activeDownloadId = -1L
+    private var activeDownloadManager: DownloadManager? = null
+    private val downloadProgressPoll = object : Runnable {
+        override fun run() {
+            val manager = activeDownloadManager ?: return
+            val id = activeDownloadId
+            if (id < 0) return
+            val query = DownloadManager.Query().setFilterById(id)
+            manager.query(query)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                    val downloaded = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                    val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                    when (status) {
+                        DownloadManager.STATUS_SUCCESSFUL -> finishGitHubDownload(id)
+                        DownloadManager.STATUS_FAILED -> failGitHubDownload(id)
+                        DownloadManager.STATUS_RUNNING, DownloadManager.STATUS_PENDING,
+                        DownloadManager.STATUS_PAUSED -> {
+                            if (total > 0L) {
+                                val percent = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                                updateProgressView?.isIndeterminate = false
+                                updateProgressView?.progress = percent
+                                updateActionButton?.text = "Downloading $percent%"
+                            }
+                            mainHandler.postDelayed(this, 350L)
+                        }
+                    }
+                } else failGitHubDownload(id)
+            } ?: failGitHubDownload(id)
+        }
+    }
 
     private val navy = Color.rgb(5, 20, 42)
     private val cyan = Color.rgb(0, 190, 245)
@@ -824,11 +856,7 @@ class MainActivity : ComponentActivity() {
         updates.addView(text("Current version: $installedVersionName ($installedVersionCode)", 13f, Color.WHITE))
         latestVersionView = text("Latest version: not checked", 13f, muted)
         updates.addView(latestVersionView)
-        updateStatusView = text(
-            if (updateClient().configured) "Sign in with an authorized AL NAJMA update account to check."
-            else "Update service is currently unavailable. Please try again later.",
-            13f, muted
-        )
+        updateStatusView = text("Check GitHub for the latest published version.", 13f, muted)
         updates.addView(updateStatusView)
         releaseNotesView = text("Release notes: none", 12f, muted)
         updates.addView(releaseNotesView)
@@ -839,147 +867,44 @@ class MainActivity : ComponentActivity() {
             topMargin = dp(6); bottomMargin = dp(4)
         })
         val prefs = getSharedPreferences("app_updates", MODE_PRIVATE)
-        lastSuccessfulCheckView = text("Last successful check: ${prefs.getString("last_success", "Never")}", 12f, muted)
-        updates.addView(lastSuccessfulCheckView)
-        updateActionButton = button("Check for Updates") { beginPrivateUpdateCheck() }
+        lastCheckedView = text("Last checked: ${prefs.getString("last_checked", "Never")}", 12f, muted)
+        updates.addView(lastCheckedView)
+        updateActionButton = button("Check for Updates") { beginGitHubUpdateCheck() }
         updates.addView(updateActionButton)
-        if (updateVault.read() != null) {
-            updates.addView(button("Sign out of update account") {
-                updateVault.clear()
-                availableRelease = null
-                latestVersionView?.text = "Latest version: not checked"
-                releaseNotesView?.text = "Release notes: none"
-                updateStatusView?.text = "Signed out. Sign in with an authorized account to check."
-                updateActionButton?.text = "Check for Updates"
-                updateActionButton?.setOnClickListener { beginPrivateUpdateCheck() }
-            })
-        }
         addCard(updates)
     }
 
-    private fun beginPrivateUpdateCheck() {
-        val client = updateClient()
-        if (!client.configured) {
-            showUpdateStatus("Update service is unavailable. Please try again later.")
-            return
-        }
+    private fun beginGitHubUpdateCheck() {
         if (updateBusy) return
-        val tokens = updateVault.read()
-        if (tokens == null) {
-            promptForUpdateSignIn { email, password -> authenticateAndCheck(client, email, password) }
-        } else {
-            checkForLatest(client, tokens)
-        }
-    }
-
-    private fun updateClient() = PrivateUpdateClient(
-        BuildConfig.SUPABASE_URL,
-        BuildConfig.SUPABASE_ANON_KEY
-    )
-
-    private fun promptForUpdateSignIn(onCredentials: (String, String) -> Unit) {
-        val form = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        val email = EditText(this).apply {
-            hint = "Authorized account email"
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-            setSingleLine(true)
-        }
-        val password = EditText(this).apply {
-            hint = "Password"
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
-        }
-        form.addView(email)
-        form.addView(password)
-        AlertDialog.Builder(this)
-            .setTitle("Sign in for private updates")
-            .setMessage("Only an authorized AL NAJMA update account can access releases.")
-            .setView(form)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Sign in") { _, _ ->
-                val address = email.text.toString().trim()
-                val secret = password.text.toString()
-                if (address.isBlank() || secret.isBlank()) {
-                    showUpdateStatus("Authentication required. Enter your account details and try again.")
-                } else onCredentials(address, secret)
-            }.show()
-    }
-
-    private fun authenticateAndCheck(client: PrivateUpdateClient, email: String, password: String) {
         setUpdateBusy(true, "Checking for updates…")
+        val checkedAt = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date())
+        getSharedPreferences("app_updates", MODE_PRIVATE).edit().putString("last_checked", checkedAt).apply()
+        lastCheckedView?.text = "Last checked: $checkedAt"
         updateExecutor.execute {
             try {
-                val tokens = client.signIn(email, password)
-                updateVault.write(tokens)
-                mainHandler.post { checkForLatest(client, tokens) }
-            } catch (failure: Exception) {
-                Log.w(UPDATE_LOG_TAG, "Update account sign-in failed (${failure.javaClass.simpleName})")
-                mainHandler.post {
-                    setUpdateBusy(false)
-                    showUpdateStatus(failure.userUpdateMessage())
-                }
-            }
-        }
-    }
-
-    private fun checkForLatest(client: PrivateUpdateClient, original: UpdateTokens) {
-        setUpdateBusy(true, "Checking for updates…")
-        updateExecutor.execute {
-            try {
-                var tokens = original
-                if (tokens.expiresAtMillis < System.currentTimeMillis() + TOKEN_REFRESH_MARGIN_MS) {
-                    tokens = client.refresh(tokens.refreshToken)
-                    updateVault.write(tokens)
-                }
-                val release = try {
-                    client.latest(tokens.accessToken)
-                } catch (first: UpdateServiceFailure) {
-                    if (first.kind != UpdateServiceFailure.Kind.AUTHENTICATION) throw first
-                    tokens = client.refresh(tokens.refreshToken)
-                    updateVault.write(tokens)
-                    client.latest(tokens.accessToken)
-                }
-                if (release == null) {
-                    mainHandler.post {
-                        setUpdateBusy(false)
-                        showUpdateStatus("Update service is unavailable. Please try again later.")
-                    }
-                    return@execute
-                }
+                val release = GitHubReleaseClient().fetchLatest()
                 val installedCert = installedCertificateSha256()
                 if (release.signingCertificateSha256 != installedCert) {
-                    throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "Release signing identity did not match")
+                    throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Release signing identity did not match")
                 }
-                val checkedAt = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date())
-                getSharedPreferences("app_updates", MODE_PRIVATE).edit()
-                    .putString("last_success", checkedAt).apply()
                 mainHandler.post {
                     setUpdateBusy(false)
-                    updateVault.write(tokens)
-                    latestVersionView?.text = "Latest version: ${release.versionName} (${release.versionCode})"
+                    latestVersionView?.text = "Latest version: ${release.name} · ${release.versionName} (${release.versionCode})"
                     releaseNotesView?.text = "Release notes: ${release.releaseNotes.ifBlank { "No release notes provided." }}"
-                    lastSuccessfulCheckView?.text = "Last successful check: $checkedAt"
                     availableRelease = release
-                    if (release.versionCode > installedVersionCode) {
-                        showUpdateStatus(if (release.mandatory) "Mandatory update available." else "Update available.")
+                    if (GitHubReleaseParser.hasUpdate(installedVersionCode, release.versionCode)) {
+                        showUpdateStatus("Update available · published ${release.publishedAt}")
                         updateActionButton?.text = "Download Update"
                         updateActionButton?.setOnClickListener { downloadAvailableUpdate() }
                     } else {
                         showUpdateStatus("You are using the latest version.")
-                        updateActionButton?.text = "Check for Updates"
-                        updateActionButton?.setOnClickListener { beginPrivateUpdateCheck() }
+                        resetUpdateCheckButton()
                     }
                 }
             } catch (failure: Exception) {
-                Log.w(UPDATE_LOG_TAG, "Private update check failed (${failure.javaClass.simpleName})")
                 mainHandler.post {
                     setUpdateBusy(false)
-                    if (failure is UpdateServiceFailure && failure.kind == UpdateServiceFailure.Kind.AUTHENTICATION) {
-                        updateVault.clear()
-                    }
+                    lastCheckedView?.text = "Last checked: $checkedAt"
                     showUpdateStatus(failure.userUpdateMessage())
                 }
             }
@@ -993,52 +918,89 @@ class MainActivity : ComponentActivity() {
             showUpdateStatus("You are using the latest version.")
             return
         }
-        updateBusy = true
-        updateActionButton?.isEnabled = false
-        updateActionButton?.text = "Downloading…"
-        updateProgressView?.apply { progress = 0; isIndeterminate = true; visibility = View.VISIBLE }
-        showUpdateStatus("Downloading update securely…")
-        val client = updateClient()
-        updateExecutor.execute {
-            var candidate: File? = null
-            try {
-                val target = File(cacheDir, "updates/alnajma-${release.versionCode}.apk")
-                candidate = target
-                client.download(release, target) { progress ->
-                    mainHandler.post {
-                        updateProgressView?.isIndeterminate = false
-                        updateProgressView?.progress = progress
-                        updateActionButton?.text = "Downloading $progress%"
-                    }
-                }
-                verifyDownloadedApk(target, release)
-                mainHandler.post {
-                    updateBusy = false
-                    verifiedUpdateFile = target
-                    updateProgressView?.visibility = View.GONE
-                    updateActionButton?.isEnabled = true
-                    updateActionButton?.text = "Install Update"
-                    updateActionButton?.setOnClickListener { installVerifiedUpdate() }
-                    showUpdateStatus("Download verified. The Android installer will ask you to confirm installation.")
-                }
-            } catch (failure: Exception) {
-                candidate?.delete()
-                Log.w(UPDATE_LOG_TAG, "Private update download or verification failed (${failure.javaClass.simpleName})")
-                mainHandler.post {
-                    updateBusy = false
-                    updateProgressView?.visibility = View.GONE
-                    updateActionButton?.isEnabled = true
-                    updateActionButton?.text = "Download Update"
-                    showUpdateStatus(failure.userUpdateMessage())
-                }
-            }
+        try {
+            val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val destinationDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: throw IllegalStateException("App download storage is unavailable")
+            File(destinationDir, "alnajma-${release.versionCode}.apk").delete()
+            val request = DownloadManager.Request(Uri.parse(release.apkAsset.browserDownloadUrl))
+                .setTitle("AL NAJMA update ${release.versionName}")
+                .setDescription("Downloading update from GitHub Releases")
+                .setMimeType("application/vnd.android.package-archive")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
+                .setAllowedOverMetered(true)
+                .setAllowedOverRoaming(false)
+                .setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, "alnajma-${release.versionCode}.apk")
+            activeDownloadManager = manager
+            activeDownloadId = manager.enqueue(request)
+            updateBusy = true
+            updateActionButton?.isEnabled = false
+            updateActionButton?.text = "Downloading…"
+            updateProgressView?.apply { progress = 0; isIndeterminate = true; visibility = View.VISIBLE }
+            showUpdateStatus("Downloading update from GitHub…")
+            mainHandler.post(downloadProgressPoll)
+        } catch (failure: Exception) {
+            updateBusy = false
+            updateActionButton?.isEnabled = true
+            showUpdateStatus(failure.userUpdateMessage())
         }
     }
 
-    private fun verifyDownloadedApk(file: File, release: PrivateRelease) {
+    private fun finishGitHubDownload(id: Long) {
+        if (id != activeDownloadId) return
+        mainHandler.removeCallbacks(downloadProgressPoll)
+        val release = availableRelease ?: return failGitHubDownload(id)
+        val uri = activeDownloadManager?.getUriForDownloadedFile(id)
+            ?: return failGitHubDownload(id)
+        val file = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "alnajma-${release.versionCode}.apk")
+        try {
+            val downloaded = contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(file).use { output -> input.copyTo(output) }
+            } ?: throw IllegalStateException("Downloaded APK is unavailable")
+            if (downloaded != file.length() || file.length() != release.apkAsset.size) {
+                throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Downloaded APK size does not match the published asset")
+            }
+            val digest = FileInputStream(file).use { input ->
+                val md = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(16 * 1024)
+                while (true) { val n = input.read(buffer); if (n < 0) break; md.update(buffer, 0, n) }
+                md.digest().joinToString("") { "%02x".format(it) }
+            }
+            if (digest != release.sha256) throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Downloaded APK checksum verification failed")
+            verifyDownloadedApk(file, release)
+            verifiedUpdateFile = file
+            updateBusy = false
+            updateProgressView?.visibility = View.GONE
+            updateActionButton?.isEnabled = true
+            updateActionButton?.text = "Install Update"
+            updateActionButton?.setOnClickListener { installVerifiedUpdate() }
+            showUpdateStatus("Download verified. Android will ask you to confirm installation.")
+        } catch (failure: Exception) {
+            file.delete()
+            failGitHubDownload(id, failure)
+        } finally {
+            activeDownloadManager?.remove(id)
+            activeDownloadId = -1L
+        }
+    }
+
+    private fun failGitHubDownload(id: Long, failure: Exception? = null) {
+        if (id != activeDownloadId) return
+        mainHandler.removeCallbacks(downloadProgressPoll)
+        activeDownloadManager?.remove(id)
+        activeDownloadId = -1L
+        updateBusy = false
+        updateProgressView?.visibility = View.GONE
+        updateActionButton?.isEnabled = true
+        updateActionButton?.text = "Download Update"
+        updateActionButton?.setOnClickListener { downloadAvailableUpdate() }
+        showUpdateStatus(failure?.userUpdateMessage() ?: "Update download failed. Check your connection and try again.")
+    }
+
+    private fun verifyDownloadedApk(file: File, release: GitHubRelease) {
         val currentCert = installedCertificateSha256()
         if (release.signingCertificateSha256 != currentCert) {
-            throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "Release signing certificate does not match the installed application")
+            throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Release signing certificate does not match the installed application")
         }
         val flags = if (Build.VERSION.SDK_INT >= 28) {
             PackageManager.GET_SIGNING_CERTIFICATES
@@ -1047,24 +1009,24 @@ class MainActivity : ComponentActivity() {
         }
         @Suppress("DEPRECATION")
         val archive = packageManager.getPackageArchiveInfo(file.absolutePath, flags)
-            ?: throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "Downloaded APK is invalid")
+            ?: throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Downloaded APK is invalid")
         if (archive.packageName != packageName || archive.appVersionCodeCompat() != release.versionCode) {
-            throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "APK package or version does not match release metadata")
+            throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "APK package or version does not match release metadata")
         }
         if (archive.appVersionCodeCompat() <= installedVersionCode) {
-            throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "APK version is not newer than the installed version")
+            throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "APK version is not newer than the installed version")
         }
         val signers: Array<Signature> = if (Build.VERSION.SDK_INT >= 28) {
             archive.signingInfo?.apkContentsSigners
-                ?: throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "APK signing certificate is missing")
+                ?: throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "APK signing certificate is missing")
         } else {
             @Suppress("DEPRECATION") archive.signatures
-                ?: throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "APK signing certificate is missing")
+                ?: throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "APK signing certificate is missing")
         }
         if (signers.size != 1 || signers.single().toByteArray().sha256Hex() != currentCert ||
             signers.single().toByteArray().sha256Hex() != release.signingCertificateSha256
         ) {
-            throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "APK signing certificate verification failed")
+            throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "APK signing certificate verification failed")
         }
     }
 
@@ -1078,12 +1040,12 @@ class MainActivity : ComponentActivity() {
         val info = packageManager.getPackageInfo(packageName, flags)
         val signatures = if (Build.VERSION.SDK_INT >= 28) {
             info.signingInfo?.apkContentsSigners
-                ?: throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "Installed signing certificate is unavailable")
+                ?: throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Installed signing certificate is unavailable")
         } else {
             @Suppress("DEPRECATION") info.signatures
-                ?: throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "Installed signing certificate is unavailable")
+                ?: throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Installed signing certificate is unavailable")
         }
-        if (signatures.size != 1) throw UpdateServiceFailure(UpdateServiceFailure.Kind.INVALID_RESPONSE, "Unexpected installed signing identity")
+        if (signatures.size != 1) throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Unexpected installed signing identity")
         return signatures.single().toByteArray().sha256Hex()
     }
 
@@ -1128,22 +1090,22 @@ class MainActivity : ComponentActivity() {
         updateBusy = busy
         updateActionButton?.isEnabled = !busy
         if (busy) updateActionButton?.text = "Please wait…"
-        else if (updateActionButton?.text == "Please wait…") {
-            updateActionButton?.text = "Check for Updates"
-            updateActionButton?.setOnClickListener { beginPrivateUpdateCheck() }
-        }
+        else if (updateActionButton?.text == "Please wait…") resetUpdateCheckButton()
         if (message != null) showUpdateStatus(message)
+    }
+
+    private fun resetUpdateCheckButton() {
+        updateActionButton?.text = "Check for Updates"
+        updateActionButton?.setOnClickListener { beginGitHubUpdateCheck() }
     }
 
     private fun showUpdateStatus(message: String) { updateStatusView?.text = message }
 
     private fun Exception.userUpdateMessage(): String = when (this) {
-        is UpdateServiceFailure -> when (kind) {
-            UpdateServiceFailure.Kind.AUTHENTICATION -> "Authentication required. Sign in to check private updates."
-            UpdateServiceFailure.Kind.ACCESS_DENIED -> "Access denied. This account is not authorized for updates."
-            UpdateServiceFailure.Kind.INVALID_RESPONSE -> "Update verification failed. The update was rejected."
-            UpdateServiceFailure.Kind.DOWNLOAD -> "Update download failed. Check your connection and try again."
-            UpdateServiceFailure.Kind.UNAVAILABLE -> "Update service is unavailable. Please try again later."
+        is GitHubReleaseFailure -> when (kind) {
+            GitHubReleaseFailure.Kind.NO_RELEASE -> "No published GitHub release is available yet."
+            GitHubReleaseFailure.Kind.INVALID_RELEASE -> "GitHub release verification failed. The update was rejected."
+            GitHubReleaseFailure.Kind.SERVICE_UNAVAILABLE -> "GitHub is unavailable right now. Check your connection and try again."
         }
         else -> "Update service is unavailable. Please try again later."
     }

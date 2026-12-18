@@ -1,4 +1,0 @@
-[functions.alnajma-release]
-# The function validates Supabase Auth user JWTs itself so it can use the same
-# endpoint for authenticated checks and the separately protected publisher.
-verify_jwt = false

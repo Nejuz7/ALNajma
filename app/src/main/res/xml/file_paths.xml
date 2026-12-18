@@ -2,4 +2,5 @@
     <cache-path name="shared_docs" path="." />
     <cache-path name="verified_updates" path="updates/" />
     <external-files-path name="documents" path="Documents/" />
+    <external-files-path name="downloaded_updates" path="Download/" />
 </paths>
