@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add portable, integrity-checked business backup and restore for the SQLite database, allowlisted app settings, and linked invoice PDFs; stage restores and roll back interrupted replacements.
+- Add the Backup & Restore card to Settings with SAF save/restore, last-backup metadata, sharing, and English/Arabic labels.
+- Prepare version 1.0.1 with versionCode 5 while keeping application ID and database schema unchanged.
 - Prepare the first official 1.0.0 version with versionCode 4, preserving package ID and SQLite schema version.
 - Replace the bottom text-only navigation with evenly spaced cyan-highlighted vector icons and compact labels for all five existing destinations.
 - Replace the Supabase updater with public GitHub Releases checks, numeric version comparisons, SHA-256 and signer verification, DownloadManager progress, and the standard Android installer.

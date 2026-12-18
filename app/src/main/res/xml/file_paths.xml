@@ -3,4 +3,5 @@
     <cache-path name="verified_updates" path="updates/" />
     <external-files-path name="documents" path="Documents/" />
     <external-files-path name="downloaded_updates" path="Download/" />
+    <files-path name="business_backups" path="backups/" />
 </paths>

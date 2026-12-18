@@ -24,6 +24,7 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.Settings
+import android.provider.DocumentsContract
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -80,6 +81,31 @@ private const val ALNAJMA_DATABASE_VERSION = 6
 private const val UPDATE_LOG_TAG = "ALNajmaUpdates"
 
 class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "alnajma.db", null, ALNAJMA_DATABASE_VERSION) {
+    private val appContext = ctx.applicationContext
+
+    fun createConsistentBackupSnapshot(destination: File) {
+        val database = writableDatabase
+        val mode = database.rawQuery("PRAGMA journal_mode", null).use { c -> c.moveToFirst(); c.getString(0) }
+        if (mode.equals("wal", true)) {
+            val checkpoint = database.rawQuery("PRAGMA wal_checkpoint(FULL)", null).use { c ->
+                c.moveToFirst(); Triple(c.getInt(0), c.getInt(1), c.getInt(2))
+            }
+            check(checkpoint.first == 0 && checkpoint.second == checkpoint.third) {
+                "Could not checkpoint the database safely for backup."
+            }
+        }
+        val source = appContext.getDatabasePath("alnajma.db")
+        check(source.isFile) { "Application database is missing." }
+        database.beginTransaction()
+        try {
+            val integrity = database.rawQuery("PRAGMA integrity_check", null).use { c -> c.moveToFirst(); c.getString(0) }
+            check(integrity.equals("ok", true)) { "Application database integrity check failed." }
+            FileInputStream(source).use { input -> FileOutputStream(destination).use { input.copyTo(it) } }
+            check(destination.isFile && destination.length() > 0L) { "Database snapshot could not be created." }
+            database.setTransactionSuccessful()
+        } finally { database.endTransaction() }
+    }
+
     override fun onCreate(db: android.database.sqlite.SQLiteDatabase) {
         db.execSQL("""CREATE TABLE products(
             id INTEGER PRIMARY KEY AUTOINCREMENT, brand TEXT, category TEXT, name TEXT, model TEXT,
@@ -472,7 +498,10 @@ class MainActivity : ComponentActivity() {
     private val exportCatalogueRequest = 7402
     private val installPermissionRequest = 7403
     private val installApkRequest = 7404
+    private val backupExportRequest = 7405
+    private val backupImportRequest = 7406
     private val updateExecutor = Executors.newSingleThreadExecutor()
+    private val backupExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var updateStatusView: TextView? = null
     private var latestVersionView: TextView? = null
@@ -484,6 +513,10 @@ class MainActivity : ComponentActivity() {
     private var verifiedUpdateFile: File? = null
     private var installedVersionCode = 0L
     private var updateBusy = false
+    private var backupStatusView: TextView? = null
+    private var lastBackupView: TextView? = null
+    private var backupSizeView: TextView? = null
+    private var backupBusy = false
     private var activeDownloadId = -1L
     private var activeDownloadManager: DownloadManager? = null
     private val downloadProgressPoll = object : Runnable {
@@ -604,9 +637,11 @@ class MainActivity : ComponentActivity() {
     private fun initializeApp() {
         Thread {
             try {
+                BusinessBackupService.recoverInterruptedRestore(applicationContext)
                 val initializedDb = ProductDb(applicationContext)
                 val cataloguePrefs = getSharedPreferences("catalogue_seed", MODE_PRIVATE)
-                if (initializedDb.count() == 0 || cataloguePrefs.getInt("version", 0) < 6) {
+                val restored = getSharedPreferences("backup_restore", MODE_PRIVATE).getBoolean("database_restored", false)
+                if (!restored && (initializedDb.count() == 0 || cataloguePrefs.getInt("version", 0) < 6)) {
                     initializedDb.importDemo(applicationContext)
                     cataloguePrefs.edit().putInt("version", 6).apply()
                 }
@@ -964,6 +999,296 @@ class MainActivity : ComponentActivity() {
         updateActionButton = button("Check for Updates") { beginGitHubUpdateCheck() }
         updates.addView(updateActionButton)
         addCard(updates)
+
+        val backupPrefs = getSharedPreferences("backup_restore", MODE_PRIVATE)
+        val lastAt = backupPrefs.getLong("last_backup_at", 0L)
+        val savedBytes = backupPrefs.getLong("last_backup_size", 0L)
+        val ar = isArabicUi()
+        val backupCard = card()
+        backupCard.addView(text(if (ar) "النسخ الاحتياطي والاستعادة" else "Backup & Restore", 17f, cyan, true))
+        val lastRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        lastRow.addView(BackupActionIcon("history", cyan), LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(8) })
+        lastBackupView = text(
+            if (lastAt == 0L) (if (ar) "آخر نسخة احتياطية: لا يوجد" else "Last backup: Never")
+            else (if (ar) "آخر نسخة احتياطية: ${formatBackupDate(lastAt)}" else "Last backup: ${formatBackupDate(lastAt)}"),
+            12f, Color.WHITE
+        )
+        lastRow.addView(lastBackupView)
+        backupCard.addView(lastRow)
+        backupSizeView = text(
+            if (ar) "حجم الملف: ${if (savedBytes == 0L) "—" else formatBackupSize(savedBytes)}"
+            else "Backup file size: ${if (savedBytes == 0L) "—" else formatBackupSize(savedBytes)}",
+            12f, muted
+        )
+        backupCard.addView(backupSizeView)
+        backupStatusView = text(if (ar) "حالة النسخ: جاهز" else "Backup status: Ready", 12f, muted)
+        backupCard.addView(backupStatusView)
+        backupCard.addView(backupAction("backup", if (ar) "نسخ احتياطي الآن" else "Backup Now") { beginBackupDocument() })
+        backupCard.addView(backupAction("restore", if (ar) "استعادة نسخة احتياطية" else "Restore Backup") { chooseBackupToRestore() })
+        backupCard.addView(backupAction("share", if (ar) "مشاركة النسخة الاحتياطية" else "Share Backup") { shareLatestBackup() })
+        addCard(backupCard)
+    }
+
+    private fun isArabicUi(): Boolean {
+        val language = if (Build.VERSION.SDK_INT >= 24) resources.configuration.locales[0].language else @Suppress("DEPRECATION") resources.configuration.locale.language
+        return language.equals("ar", true)
+    }
+
+    private fun backupAction(symbol: String, label: String, action: () -> Unit): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+        isClickable = true
+        isFocusable = true
+        contentDescription = label
+        setPadding(dp(12), dp(7), dp(12), dp(7))
+        background = GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(Color.rgb(0, 107, 220), Color.rgb(0, 184, 230))
+        ).apply { cornerRadius = dp(11).toFloat() }
+        addView(BackupActionIcon(symbol, Color.WHITE), LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(8) })
+        addView(TextView(this@MainActivity).apply {
+            text = label; textSize = 14f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
+        setOnClickListener { action() }
+        layoutParams = LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(6) }
+    }
+
+    private inner class BackupActionIcon(private val symbol: String, private val tint: Int) : View(this@MainActivity) {
+        private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = tint; style = Paint.Style.STROKE; strokeWidth = 1.8f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+        }
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val scale = minOf(width, height).toFloat() / 24f
+            val saved = canvas.save()
+            canvas.translate((width - 24f * scale) / 2f, (height - 24f * scale) / 2f)
+            canvas.scale(scale, scale)
+            when (symbol) {
+                "backup" -> {
+                    canvas.drawArc(4f, 9f, 18f, 21f, 180f, 180f, false, pen)
+                    canvas.drawArc(8f, 4f, 19f, 16f, 185f, 170f, false, pen)
+                    canvas.drawLine(12f, 18f, 12f, 8f, pen); canvas.drawLine(9f, 11f, 12f, 8f, pen); canvas.drawLine(15f, 11f, 12f, 8f, pen)
+                }
+                "restore" -> {
+                    canvas.drawRoundRect(3f, 8f, 21f, 20f, 4f, 4f, pen)
+                    canvas.drawOval(3f, 5f, 21f, 11f, pen)
+                    canvas.drawOval(3f, 14f, 21f, 20f, pen)
+                    canvas.drawLine(7f, 10f, 17f, 10f, pen)
+                    canvas.drawLine(7f, 15f, 17f, 15f, pen)
+                }
+                "history" -> {
+                    canvas.drawCircle(12f, 12f, 9f, pen)
+                    canvas.drawLine(12f, 6.5f, 12f, 12f, pen)
+                    canvas.drawLine(12f, 12f, 16f, 14.5f, pen)
+                    canvas.drawArc(2f, 2f, 10f, 10f, 180f, 100f, false, pen)
+                }
+                else -> {
+                    canvas.drawRoundRect(4f, 3f, 20f, 21f, 2f, 2f, pen)
+                    canvas.drawLine(8f, 8f, 16f, 8f, pen); canvas.drawLine(8f, 12f, 16f, 12f, pen); canvas.drawLine(8f, 16f, 14f, 16f, pen)
+                }
+            }
+            canvas.restoreToCount(saved)
+        }
+    }
+
+    private fun beginBackupDocument() {
+        if (backupBusy) return
+        val now = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/zip"
+                putExtra(Intent.EXTRA_TITLE, "AL_NAJMA_Backup_$now.zip")
+            }, backupExportRequest)
+        } catch (failure: Exception) {
+            showBackupStatus(backupErrorMessage(failure))
+        }
+    }
+
+    private fun chooseBackupToRestore() {
+        if (backupBusy) return
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/zip"
+                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/octet-stream"))
+            }, backupImportRequest)
+        } catch (failure: Exception) {
+            showBackupStatus(backupErrorMessage(failure))
+        }
+    }
+
+    private fun startBackup(uri: Uri) {
+        if (backupBusy) return
+        backupBusy = true
+        showBackupStatus(if (isArabicUi()) "جارٍ إنشاء نسخة احتياطية…" else "Creating and validating backup…")
+        val temp = File(cacheDir, "alnajma-backup-${System.currentTimeMillis()}.zip")
+        backupExecutor.execute {
+            try {
+                val packageInfo = packageManager.getPackageInfo(packageName, 0)
+                val service = BusinessBackupService(applicationContext, db)
+                val result = service.createBackup(temp, packageInfo.versionName ?: "unknown", packageInfo.appVersionCodeCompat())
+                try {
+                    val output = contentResolver.openOutputStream(uri, "w") ?: error("The selected backup location could not be opened.")
+                    output.use { destination ->
+                        FileInputStream(result.archiveFile).use { input ->
+                            val buffer = ByteArray(16 * 1024)
+                            var total = 0L
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                total += count
+                                require(total <= BusinessBackupArchive.MAX_ARCHIVE_BYTES) { "Backup exceeded the supported file size." }
+                                destination.write(buffer, 0, count)
+                            }
+                            require(total == result.byteSize) { "Backup copy ended before all bytes were written." }
+                        }
+                    }
+                } catch (failure: Exception) {
+                    runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+                    throw failure
+                }
+                val localBackup = File(filesDir, "backups/latest.zip")
+                localBackup.parentFile?.let { require(it.exists() || it.mkdirs()) { "Could not prepare the local share copy." } }
+                val localTemp = File(localBackup.parentFile, "latest-${System.currentTimeMillis()}.partial")
+                FileInputStream(result.archiveFile).use { input -> FileOutputStream(localTemp).use { input.copyTo(it) } }
+                replaceInternalBackup(localTemp, localBackup)
+                val succeededAt = System.currentTimeMillis()
+                val updated = getSharedPreferences("backup_restore", MODE_PRIVATE).edit()
+                    .putLong("last_backup_at", succeededAt).putLong("last_backup_size", result.byteSize).commit()
+                require(updated) { "Backup was saved, but backup history could not be updated." }
+                mainHandler.post {
+                    backupBusy = false
+                    val ar = isArabicUi()
+                    lastBackupView?.text = if (ar) "آخر نسخة احتياطية: ${formatBackupDate(succeededAt)}" else "Last backup: ${formatBackupDate(succeededAt)}"
+                    backupSizeView?.text = if (ar) "حجم الملف: ${formatBackupSize(result.byteSize)}" else "Backup file size: ${formatBackupSize(result.byteSize)}"
+                    val suffix = if (result.pdfsUnavailable > 0) {
+                        if (ar) "؛ تعذر تضمين ${result.pdfsUnavailable} ملف فاتورة مفقود" else "; ${result.pdfsUnavailable} linked invoice PDF(s) were unavailable"
+                    } else ""
+                    showBackupStatus((if (ar) "اكتمل النسخ الاحتياطي: ${result.pdfsIncluded} ملف فاتورة" else "Backup completed: ${result.pdfsIncluded} invoice PDF(s) included") + suffix)
+                    toast(if (ar) "تم حفظ النسخة الاحتياطية" else "AL NAJMA backup saved")
+                }
+            } catch (failure: Exception) {
+                mainHandler.post { backupBusy = false; showBackupStatus(backupErrorMessage(failure)) }
+            } finally { temp.delete() }
+        }
+    }
+
+    private fun restoreFromDocument(uri: Uri) {
+        if (backupBusy) return
+        backupBusy = true
+        showBackupStatus(if (isArabicUi()) "جارٍ التحقق من النسخة الاحتياطية…" else "Validating backup before restore…")
+        val received = File(cacheDir, "restore-input-${System.currentTimeMillis()}.zip")
+        backupExecutor.execute {
+            var prepared: PreparedBusinessRestore? = null
+            try {
+                val input = contentResolver.openInputStream(uri) ?: error("The selected backup file could not be opened.")
+                input.use { source -> FileOutputStream(received).use { target ->
+                    val buffer = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        require(total <= BusinessBackupArchive.MAX_ARCHIVE_BYTES) { "Backup archive is too large." }
+                        target.write(buffer, 0, count)
+                    }
+                } }
+                require(received.length() > 0L) { "The selected backup file is empty." }
+                val packageInfo = packageManager.getPackageInfo(packageName, 0)
+                prepared = BusinessBackupService(applicationContext, db).prepareRestore(received, packageInfo.appVersionCodeCompat())
+                val ready = prepared
+                mainHandler.post { showRestoreConfirmation(ready) }
+            } catch (failure: Exception) {
+                prepared?.cleanup()
+                mainHandler.post { backupBusy = false; showBackupStatus(backupErrorMessage(failure)) }
+            } finally { received.delete() }
+        }
+    }
+
+    private fun showRestoreConfirmation(prepared: PreparedBusinessRestore) {
+        backupBusy = false
+        val counts = prepared.counts
+        val ar = isArabicUi()
+        val message = if (ar) {
+            "ستحل النسخة محل بيانات المنتجات والفواتير وبنودها والإعدادات وملفات PDF المرتبطة.\n\nالمنتجات: ${counts.products}\nالفواتير: ${counts.invoices}\nبنود الفواتير: ${counts.invoiceItems}\nملفات PDF: ${counts.invoicePdfs}\n\nتاريخ النسخة: ${formatBackupDate(prepared.extracted.manifest.createdAt)}"
+        } else {
+            "Restoring replaces current inventory, invoices, invoice items, included preferences and linked invoice PDFs.\n\nProducts: ${counts.products}\nInvoices: ${counts.invoices}\nInvoice items: ${counts.invoiceItems}\nInvoice PDFs: ${counts.invoicePdfs}\n\nBackup created: ${formatBackupDate(prepared.extracted.manifest.createdAt)}"
+        }
+        var committing = false
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (ar) "تأكيد استعادة البيانات" else "Confirm business data restore")
+            .setMessage(message)
+            .setNegativeButton(if (ar) "إلغاء" else "Cancel", null)
+            .setPositiveButton(if (ar) "استعادة واستبدال البيانات" else "Restore and replace data") { _, _ ->
+                committing = true
+                backupBusy = true
+                showBackupStatus(if (ar) "جارٍ استعادة البيانات…" else "Restoring business data safely…")
+                backupExecutor.execute {
+                    try {
+                        val service = BusinessBackupService(applicationContext, db)
+                        val restoredCounts = service.commitRestore(prepared, db) { reopened -> db = reopened }
+                        mainHandler.post {
+                            backupBusy = false
+                            showSettings()
+                            showBackupStatus(if (ar) "تمت الاستعادة والتحقق من سلامة البيانات." else "Restore completed and database integrity was verified.")
+                            toast(if (ar) "تمت استعادة ${restoredCounts.products} منتج و${restoredCounts.invoices} فاتورة" else "Restored ${restoredCounts.products} products and ${restoredCounts.invoices} invoices")
+                        }
+                    } catch (failure: Exception) {
+                        mainHandler.post { backupBusy = false; showSettings(); showBackupStatus(backupErrorMessage(failure)) }
+                    }
+                }
+            }.create()
+        dialog.setOnDismissListener { if (!committing) prepared.cleanup() }
+        dialog.show()
+    }
+
+    private fun shareLatestBackup() {
+        val file = File(filesDir, "backups/latest.zip")
+        if (!file.isFile) {
+            showBackupStatus(if (isArabicUi()) "أنشئ نسخة احتياطية أولاً لمشاركتها." else "Create a backup before sharing it.")
+            return
+        }
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/zip"; putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "AL NAJMA business backup")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, if (isArabicUi()) "مشاركة النسخة الاحتياطية" else "Share AL NAJMA backup"))
+            showBackupStatus(if (isArabicUi()) "تم تجهيز النسخة الاحتياطية للمشاركة." else "Backup is ready to share.")
+        } catch (failure: Exception) { showBackupStatus(backupErrorMessage(failure)) }
+    }
+
+    private fun replaceInternalBackup(source: File, target: File) {
+        val previous = if (target.exists()) File(target.parentFile, "latest-${System.currentTimeMillis()}.previous") else null
+        if (previous != null) check(target.renameTo(previous)) { "Could not preserve the previous share backup." }
+        if (!source.renameTo(target)) {
+            if (previous != null) previous.renameTo(target)
+            error("Could not finalize the share backup.")
+        }
+        previous?.delete()
+    }
+
+    private fun showBackupStatus(message: String) { backupStatusView?.text = message }
+
+    private fun formatBackupDate(time: Long) = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date(time))
+
+    private fun formatBackupSize(bytes: Long): String = when {
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    private fun backupErrorMessage(failure: Throwable): String {
+        Log.w("ALNajmaBackup", "Backup/restore operation failed (${failure.javaClass.simpleName})")
+        return if (isArabicUi()) {
+            "تعذرت العملية. تحقّق من ملف النسخة والمساحة المتاحة، ثم حاول مجدداً. لم يتم استبدال قاعدة البيانات إلا بعد التحقق من النسخة."
+        } else {
+            failure.message?.takeIf { it.isNotBlank() } ?: "Backup operation failed. Existing data was not changed."
+        }
     }
 
     private fun beginGitHubUpdateCheck() {
@@ -2384,6 +2709,18 @@ class MainActivity : ComponentActivity() {
                 RESULT_CANCELED -> showUpdateStatus("Installation was cancelled. The downloaded update is ready to install.")
                 else -> showUpdateStatus("Installation failed. Your current app version and data are unchanged.")
             }
+            return
+        }
+        if (requestCode == backupExportRequest) {
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null) startBackup(uri)
+            else showBackupStatus(if (isArabicUi()) "تم إلغاء النسخ الاحتياطي." else "Backup cancelled.")
+            return
+        }
+        if (requestCode == backupImportRequest) {
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null) restoreFromDocument(uri)
+            else showBackupStatus(if (isArabicUi()) "تم إلغاء اختيار النسخة." else "Restore selection cancelled.")
             return
         }
         if (resultCode != RESULT_OK) return

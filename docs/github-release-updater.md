@@ -18,17 +18,17 @@ The app requires these metadata fields:
 ```json
 {
   "applicationId": "com.alnajma.app",
-  "versionCode": 4,
-  "versionName": "1.0.0",
-  "apkAssetName": "al-najma-1.0.0.apk",
-  "checksumAssetName": "al-najma-1.0.0.apk.sha256",
+  "versionCode": 5,
+  "versionName": "1.0.1",
+  "apkAssetName": "al-najma-1.0.1.apk",
+  "checksumAssetName": "al-najma-1.0.1.apk.sha256",
   "sha256": "<64 hexadecimal SHA-256 characters>",
   "signingCertificateSha256": "<64 hexadecimal certificate SHA-256 characters>",
   "mandatory": false
 }
 ```
 
-The metadata version name must match the release tag (`v1.0.0`). The listed release assets must have HTTPS `browser_download_url` values and their API-reported sizes are checked. Before installation the app verifies downloaded size and SHA-256, application ID, version code, and signing certificate against both release metadata and the installed app. Android's system installer asks the user to confirm installation; same package and signer preserve application data.
+The metadata version name must match the release tag (`v1.0.1`). The listed release assets must have HTTPS `browser_download_url` values and their API-reported sizes are checked. Before installation the app verifies downloaded size and SHA-256, application ID, version code, and signing certificate against both release metadata and the installed app. Android's system installer asks the user to confirm installation; same package and signer preserve application data.
 
 ## Current availability
 
