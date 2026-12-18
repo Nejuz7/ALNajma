@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Support manually published GitHub releases using `release.json`, dynamic APK asset URLs, embedded SHA-256 verification, and the installed signer; retain compatibility with the earlier release metadata format.
+- Add `docs/manual-release-guide.md` for Android Studio signing, release metadata creation, manual GitHub upload, and device update testing.
 - Add portable, integrity-checked business backup and restore for the SQLite database, allowlisted app settings, and linked invoice PDFs; stage restores and roll back interrupted replacements.
 - Add the Backup & Restore card to Settings with SAF save/restore, last-backup metadata, sharing, and English/Arabic labels.
 - Prepare version 1.0.1 with versionCode 5 while keeping application ID and database schema unchanged.

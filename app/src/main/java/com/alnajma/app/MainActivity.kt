@@ -1301,7 +1301,7 @@ class MainActivity : ComponentActivity() {
             try {
                 val release = GitHubReleaseClient().fetchLatest()
                 val installedCert = installedCertificateSha256()
-                if (release.signingCertificateSha256 != installedCert) {
+                if (release.signingCertificateSha256 != null && release.signingCertificateSha256 != installedCert) {
                     throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Release signing identity did not match")
                 }
                 mainHandler.post {
@@ -1416,7 +1416,7 @@ class MainActivity : ComponentActivity() {
 
     private fun verifyDownloadedApk(file: File, release: GitHubRelease) {
         val currentCert = installedCertificateSha256()
-        if (release.signingCertificateSha256 != currentCert) {
+        if (release.signingCertificateSha256 != null && release.signingCertificateSha256 != currentCert) {
             throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Release signing certificate does not match the installed application")
         }
         val flags = if (Build.VERSION.SDK_INT >= 28) {
@@ -1427,7 +1427,8 @@ class MainActivity : ComponentActivity() {
         @Suppress("DEPRECATION")
         val archive = packageManager.getPackageArchiveInfo(file.absolutePath, flags)
             ?: throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Downloaded APK is invalid")
-        if (archive.packageName != packageName || archive.appVersionCodeCompat() != release.versionCode) {
+        if (archive.packageName != packageName || archive.appVersionCodeCompat() != release.versionCode ||
+            archive.versionName != release.versionName) {
             throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "APK package or version does not match release metadata")
         }
         if (archive.appVersionCodeCompat() <= installedVersionCode) {
@@ -1441,8 +1442,7 @@ class MainActivity : ComponentActivity() {
                 ?: throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "APK signing certificate is missing")
         }
         if (signers.size != 1 || signers.single().toByteArray().sha256Hex() != currentCert ||
-            signers.single().toByteArray().sha256Hex() != release.signingCertificateSha256
-        ) {
+            (release.signingCertificateSha256 != null && signers.single().toByteArray().sha256Hex() != release.signingCertificateSha256)) {
             throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "APK signing certificate verification failed")
         }
     }

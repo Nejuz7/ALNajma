@@ -1,35 +1,7 @@
 # AL NAJMA GitHub Release updater
 
-The Android updater reads `https://api.github.com/repos/Nejuz7/ALNajma/releases/latest` without credentials. The repository and its published Releases must be public for this endpoint and its APK assets to work without authentication. The app uses the release's `release-metadata.json`, APK asset, and adjacent `.sha256` asset; it does not use Actions artifacts or source archives.
+The app checks the latest published release at the public GitHub Releases API endpoint for `Nejuz7/ALNajma`. A release must include an APK and `release.json`. The app uses the APK's asset name to select the matching `browser_download_url` returned by GitHub, checks the published asset size, and verifies the APK SHA-256, package ID, increasing version code, and installed signing certificate before opening Android's standard installer.
 
-## Publishing a release
+For the manual Android Studio publishing process, see [manual-release-guide.md](manual-release-guide.md). Manual release publishing needs no GitHub Actions or Supabase configuration. The existing updater also continues to read older releases that contain `release-metadata.json` and the adjacent `.sha256` asset.
 
-Configure these GitHub Actions repository secrets with the **existing production signing identity**:
-
-- `ALNAJMA_RELEASE_KEYSTORE_BASE64`: base64 encoding of the existing JKS/PKCS12 keystore.
-- `ALNAJMA_RELEASE_STORE_PASSWORD`
-- `ALNAJMA_RELEASE_KEY_ALIAS`
-- `ALNAJMA_RELEASE_KEY_PASSWORD`
-
-Do not commit the keystore or passwords. Run **Actions → Publish AL NAJMA GitHub Release → Run workflow** with a numeric `version_code` at least equal to the project baseline and greater than the latest published release, a `version_name`, and release notes. The workflow signs with the configured existing key, verifies the application ID/version/certificate, and publishes an APK, SHA-256 file, and metadata JSON as release assets. Release tags use `v<versionName>`.
-
-The app requires these metadata fields:
-
-```json
-{
-  "applicationId": "com.alnajma.app",
-  "versionCode": 5,
-  "versionName": "1.0.1",
-  "apkAssetName": "al-najma-1.0.1.apk",
-  "checksumAssetName": "al-najma-1.0.1.apk.sha256",
-  "sha256": "<64 hexadecimal SHA-256 characters>",
-  "signingCertificateSha256": "<64 hexadecimal certificate SHA-256 characters>",
-  "mandatory": false
-}
-```
-
-The metadata version name must match the release tag (`v1.0.1`). The listed release assets must have HTTPS `browser_download_url` values and their API-reported sizes are checked. Before installation the app verifies downloaded size and SHA-256, application ID, version code, and signing certificate against both release metadata and the installed app. Android's system installer asks the user to confirm installation; same package and signer preserve application data.
-
-## Current availability
-
-The updater code can check and install releases, but a release must first be published and the four existing-key secrets must be configured in GitHub Actions. Do not rotate or replace the production signing identity. The local project intentionally contains no credentials.
+The release tag must be `v<versionName>`, and the release must be published (not a draft or prerelease). The repository and its releases are public so the app can access assets without credentials. Do not replace the existing production signing key.
