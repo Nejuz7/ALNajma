@@ -3,9 +3,19 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+def updateProjectUrl = System.getenv('ALNAJMA_SUPABASE_URL') ?: providers.gradleProperty('alnajmaSupabaseUrl').getOrElse('')
+def updateAnonKey = System.getenv('ALNAJMA_SUPABASE_ANON_KEY') ?: providers.gradleProperty('alnajmaSupabaseAnonKey').getOrElse('')
+def releaseVersionCode = providers.gradleProperty('alnajmaVersionCode').getOrElse('3').toInteger()
+def releaseVersionName = providers.gradleProperty('alnajmaVersionName').getOrElse('0.3')
+def releaseKeystore = System.getenv('ALNAJMA_RELEASE_KEYSTORE') ?: "${buildDir}/missing-production-keystore.jks"
+def releaseStorePassword = System.getenv('ALNAJMA_RELEASE_STORE_PASSWORD') ?: ''
+def releaseKeyAlias = System.getenv('ALNAJMA_RELEASE_KEY_ALIAS') ?: ''
+def releaseKeyPassword = System.getenv('ALNAJMA_RELEASE_KEY_PASSWORD') ?: ''
+
 android {
     namespace 'com.alnajma.app'
     compileSdk 36
+    buildFeatures { buildConfig true }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -20,8 +30,23 @@ android {
         applicationId 'com.alnajma.app'
         minSdk 23
         targetSdk 36
-        versionCode 3
-        versionName '0.3'
+        versionCode releaseVersionCode
+        versionName releaseVersionName
+        buildConfigField 'String', 'SUPABASE_URL', groovy.json.JsonOutput.toJson(updateProjectUrl)
+        buildConfigField 'String', 'SUPABASE_ANON_KEY', groovy.json.JsonOutput.toJson(updateAnonKey)
+    }
+
+    signingConfigs {
+        production {
+            storeFile file(releaseKeystore)
+            storePassword releaseStorePassword
+            keyAlias releaseKeyAlias
+            keyPassword releaseKeyPassword
+        }
+    }
+
+    buildTypes {
+        release { signingConfig signingConfigs.production }
     }
 }
 

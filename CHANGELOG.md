@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Implement an authenticated private update client with Android Keystore-encrypted session tokens, release checks, checksum and signer verification, download progress, and the standard Android package installer.
+- Add Supabase private release metadata/storage migration, a two-user allowlisted release Edge Function, and a GitHub Actions workflow that signs, verifies, and publishes increasing release versions.
+- Document required Supabase and GitHub secrets; the updater remains unavailable until the private backend, two account IDs, and the existing production signing key are configured.
 - Apply the Home header and bottom-navigation status/navigation/cutout insets once using edge-to-edge WindowInsets, keeping Settings accessible below the system status bar.
 - Replace the four invoice footer placeholders with custom networking switch, video intercom, CCTV camera and SMATV dish illustrations; add matching SVG source assets while rendering scalable Canvas vectors in English and Arabic PDFs.
 - Visually inspect the Settings target and one-item English and Arabic PDF footers on the API 37 emulator; install the debug update on Nothing A069P (its display was locked during visual review).
