@@ -492,7 +492,7 @@ class MainActivity : ComponentActivity() {
     private var customer = ""
     private var invoiceDate = SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date())
     private var phone1 = "+96566995128"
-    private var phone2 = "+96599467523"
+    private var phone2 = "+96566679720"
     private var customerPhone = ""
     private var customerAddress = ""
     private var currentInvoiceNo = ""
