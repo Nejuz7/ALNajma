@@ -1868,9 +1868,8 @@ class MainActivity : ComponentActivity() {
         itemsHeader.addView(text("Items", 16f, cyan, true), LinearLayout.LayoutParams(0, -2, 1f))
         val addItemButton = button("＋ Add Item") {}
         itemsHeader.addView(addItemButton)
-        listCard.addView(itemsHeader)
+        // Keep the running invoice total above the item list so it stays visible while editing.
         val linesView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        listCard.addView(linesView)
         val totals = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(8))
             background = GradientDrawable().apply {
@@ -1891,7 +1890,9 @@ class MainActivity : ComponentActivity() {
         }
         listOf(subtotalView, serviceView, discountView, totalView)
             .forEach { totals.addView(it) }
-        listCard.addView(totals, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        listCard.addView(totals, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        listCard.addView(itemsHeader)
+        listCard.addView(linesView)
         fun renderLines() {
             linesView.removeAllViews()
             lines.forEachIndexed { index, line ->
