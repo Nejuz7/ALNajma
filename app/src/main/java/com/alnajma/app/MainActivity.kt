@@ -1971,9 +1971,9 @@ class MainActivity : ComponentActivity() {
             syncInvoiceForm()
             exportPdf()
         })
-        listCard.addView(button("تصدير PDF بالعربية") {
+        listCard.addView(button("Export bilingual PDF  |  تصدير فاتورة ثنائية اللغة") {
             syncInvoiceForm()
-            exportPdf(arabic = true)
+            exportPdf()
         })
         addCard(listCard)
         addItemButton.setOnClickListener {
@@ -2056,7 +2056,7 @@ class MainActivity : ComponentActivity() {
                     loadSavedInvoice(record, duplicate = false)
                     // Re-render from saved item data so older saved invoices also use
                     // sanitized custom labels and the current PDF background layers.
-                    exportPdf(saveRecord = false, arabic = record.pdfPath.endsWith("_ar.pdf"))
+                    exportPdf(saveRecord = false)
                 })
                 val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                 actions.addView(button("Edit") { loadSavedInvoice(record, duplicate = false); showBilling() },
@@ -2481,262 +2481,301 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {}
     }
 
-    private fun exportPdf(saveRecord: Boolean = true, arabic: Boolean = false) {
+    private fun exportPdf(saveRecord: Boolean = true) {
         if (lines.isEmpty()) { toast("Add at least one product first"); return }
         if (lines.any { it.qty <= 0 || !it.price.isFinite() || it.price < 0.0 }) {
             toast("Every invoice item needs a valid quantity and unit price")
             return
         }
+
         val doc = PdfDocument()
         val pageWidth = 595
-        // Measure wrapped product names before creating the PDF page so the table,
-        // totals, and footer can all move down together when rows need extra lines.
-        val left = 28f
-        val top = 179f
-        val widths = floatArrayOf(38f, 229f, 55f, 102f, 115f)
-        val xs = FloatArray(widths.size + 1)
-        xs[0] = left
-        for (i in widths.indices) xs[i + 1] = xs[i] + widths[i]
-        val headerH = 27f
-        val maxRows = 15
-        val productPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 7.2f
-            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        }
-        val productRows = lines.map { item ->
-            val content = invoiceProductLabel(item.product)
-            val maxWidth = widths[1] - 12f
-            val wrapped = mutableListOf<String>()
-            var remaining = content.trim()
-            while (remaining.isNotEmpty()) {
-                val fit = productPaint.breakText(remaining, true, maxWidth, null).coerceAtLeast(1)
-                var end = fit.coerceAtMost(remaining.length)
-                if (end < remaining.length) {
-                    val space = remaining.lastIndexOf(' ', end - 1)
-                    if (space > 0) end = space
-                }
-                wrapped += remaining.substring(0, end).trim()
-                remaining = remaining.substring(end).trimStart()
-            }
-            val lineHeight = productPaint.fontMetrics.let { it.descent - it.ascent }
-            wrapped to maxOf(23f, wrapped.size * lineHeight + 10f)
-        }
-        val rowHeights = productRows.map { it.second }
-        // Keep each A4 page within the printable table area. Long item names
-        // consume more of the height budget because their rows are measured above.
-        val pageRanges = paginateInvoiceRows(rowHeights)
-        val blue = Color.rgb(0, 145, 224)
-        val darkBlue = Color.rgb(5, 25, 52)
-        val gridBlue = Color.rgb(57, 155, 218)
-        val textBlue = Color.rgb(15, 39, 68)
-        val lightBlue = Color.rgb(246, 251, 255)
+        val pageHeight = 840
+        val designWidth = 1089f
+        val scale = pageWidth / designWidth
+        val pageItems = lines.chunked(5)
+        val navy = Color.rgb(3, 25, 61)
+        val deepNavy = Color.rgb(2, 18, 45)
+        val cyan = Color.rgb(0, 190, 239)
+        val ink = Color.rgb(8, 35, 83)
+        val grid = Color.rgb(151, 165, 184)
+        val pale = Color.rgb(247, 250, 253)
 
-        fun paint(color: Int, size: Float, bold: Boolean = false): Paint =
+        fun textPaint(size: Float, color: Int = ink, bold: Boolean = false): Paint =
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                this.color = color
                 textSize = size
-                typeface = if (bold) Typeface.create("sans-serif", Typeface.BOLD) else Typeface.create("sans-serif", Typeface.NORMAL)
+                this.color = color
+                typeface = if (bold) Typeface.create("sans-serif", Typeface.BOLD)
+                    else Typeface.create("sans-serif", Typeface.NORMAL)
             }
-        val p = paint(textBlue, 9f)
-        val white = paint(Color.WHITE, 9f, true)
-        val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = gridBlue; strokeWidth = 0.8f }
-        val thin = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(190, 216, 239); strokeWidth = 0.6f }
-
-        pageRanges.forEachIndexed { pageIndex, pageRange ->
-        val pageLines = pageRange.map { lines[it] }
-        val pageRows = pageRange.map { productRows[it] }
-        val pageRowHeights = pageRange.map { rowHeights[it] }
-        val rowCount = if (pageIndex == pageRanges.lastIndex) maxOf(maxRows, pageLines.size) else pageLines.size
-        val tableBottom = top + headerH + pageRowHeights.sum() + (rowCount - pageLines.size) * 23f
-        val totalsTop = tableBottom + 14f
-        val footerY = maxOf(785f, totalsTop + 4 * 20f + 18f)
-        val pageHeight = 842
-        val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIndex + 1).create())
-        val canvas = page.canvas
-        canvas.drawColor(Color.WHITE)
-        drawInvoiceNetworkBackground(canvas, pageWidth.toFloat(), pageHeight.toFloat())
-
-        // The approved AL NAJMA wordmark is cropped from the supplied Arabic invoice reference.
-        val wordmark = BitmapFactory.decodeResource(resources, R.drawable.alnajma_invoice_wordmark)
-        if (wordmark != null) {
-            val markWidth = 190f
-            val markHeight = markWidth * wordmark.height / wordmark.width
-            canvas.drawBitmap(wordmark, null, android.graphics.RectF(35f, 8f, 35f + markWidth, 8f + markHeight),
-                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-            wordmark.recycle()
+        fun fill(color: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.FILL
         }
-        val subtitle = if (arabic) "أنظمة الشبكات والأمن والأقمار الصناعية" else "Networking, Security & Satellite Solutions"
-        val subtitlePaint = paint(darkBlue, 7.2f, true)
-        drawInvoiceText(canvas, subtitle, 36f, 277f, 68f, subtitlePaint)
-        val contactName = paint(textBlue, 8.2f, true)
-        val contactPhone = paint(textBlue, 7.5f)
-        val firstContact = if (arabic) "نجيب" else "Nejeeb"
-        val secondContact = if (arabic) "مشهوك" else "Mahshook"
-        canvas.drawLine(28f, 91f, 567f, 91f, line)
+        fun stroke(color: Int, width: Float = 2f) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            style = Paint.Style.STROKE
+            strokeWidth = width
+        }
+        fun rounded(canvas: Canvas, l: Float, t: Float, r: Float, b: Float, radius: Float, color: Int) {
+            canvas.drawRoundRect(l, t, r, b, radius, radius, fill(color))
+        }
+        fun bilingual(canvas: Canvas, en: String, ar: String, left: Float, right: Float,
+                      y: Float, size: Float = 22f, bold: Boolean = false) {
+            drawInvoiceText(canvas, en, left, right, y, textPaint(size, ink, bold), Layout.Alignment.ALIGN_CENTER)
+            drawInvoiceText(canvas, ar, left, right, y + 27f, textPaint(size, ink, bold), Layout.Alignment.ALIGN_CENTER)
+        }
 
-        // Approved compact order: company contacts, customer, then invoice date and number.
-        val label = paint(textBlue, 9f)
-        val value = paint(textBlue, 10f, true)
-        canvas.drawLine(207f, 104f, 207f, 171f, line)
-        canvas.drawLine(397f, 104f, 397f, 171f, line)
-        drawInvoiceText(canvas, firstContact, 38f, 197f, 119f, contactName)
-        canvas.drawText("+965 66995128", 38f, 132f, contactPhone)
-        drawInvoiceText(canvas, secondContact, 38f, 197f, 151f, contactName)
-        canvas.drawText("+965 99467523", 38f, 164f, contactPhone)
-
-        val invoiceNo = currentInvoiceNo.ifBlank { "AN-${System.currentTimeMillis().toString().takeLast(6)}" }
-        drawInvoiceText(canvas, if (arabic) "العميل" else "CUSTOMER", 220f, 387f, 119f, label)
-        if (customer.isNotBlank()) drawInvoiceText(canvas, customer.take(34), 220f, 387f, 135f, value)
-        if (customerPhone.isNotBlank()) {
-            drawInvoiceText(canvas, if (arabic) "الهاتف:" else "Phone:", 220f, 267f, 154f, label)
-            drawInvoiceText(canvas, customerPhone.take(24), 270f, 387f, 154f, p)
-        }
-        if (customerAddress.isNotBlank()) {
-            drawInvoiceText(canvas, if (arabic) "العنوان:" else "Address:", 220f, 267f, 167f, label)
-            drawInvoiceText(canvas, customerAddress.take(20), 270f, 387f, 167f, p)
-        }
-        drawInvoiceText(canvas, if (arabic) "التاريخ" else "DATE", 410f, 557f, 119f, label)
-        canvas.drawText(invoiceDate, 410f, 135f, value)
-        drawInvoiceText(canvas, if (arabic) "رقم الفاتورة" else "INVOICE NO.", 410f, 557f, 151f, label)
-        canvas.drawText(invoiceNo, 410f, 167f, value)
-
-        // Product table: five columns with the available width redistributed.
-        canvas.drawRect(left, top, xs.last(), top + headerH, paint(darkBlue, 9f, true).apply { style = Paint.Style.FILL })
-        val headers = if (arabic) listOf("#", "الصنف", "الكمية", "السعر (د.ك)", "الإجمالي (د.ك)")
-            else listOf("#", "Item", "Qty", "Unit Price (KD)", "Total (KD)")
-        headers.forEachIndexed { i, h ->
-            drawInvoiceText(canvas, h, xs[i], xs[i + 1], top + 18f, white, Layout.Alignment.ALIGN_CENTER)
-        }
-        // Table cells and alternating row fills.
-        var rowTop = top + headerH
-        for (r in 0 until rowCount) {
-            val y1 = rowTop
-            val y2 = y1 + pageRowHeights.getOrElse(r) { 23f }
-            if (r % 2 == 1) canvas.drawRect(left, y1, xs.last(), y2, paint(lightBlue, 1f).apply { style = Paint.Style.FILL })
-            rowTop = y2
-        }
-        // Place the logo above row fills so its faint mark remains visible through the table,
-        // while text and grid lines are still drawn on top for readability.
-        drawInvoiceLogoWatermark(canvas, pageWidth.toFloat())
-        // Row data.
-        var currentRowTop = top + headerH
-        pageLines.forEachIndexed { i, item ->
-            val rowHeight = pageRowHeights[i]
-            val metrics = productPaint.fontMetrics
-            val textBlockHeight = pageRows[i].first.size * (metrics.descent - metrics.ascent)
-            val firstBaseline = currentRowTop + (rowHeight - textBlockHeight) / 2f - metrics.ascent
-            val baseline = currentRowTop + rowHeight / 2f + (p.descent() - p.ascent()) / 2f
-            drawInvoiceText(canvas, "${pageRange.first + i + 1}", xs[0], xs[1], baseline, p, Layout.Alignment.ALIGN_CENTER)
-            pageRows[i].first.forEachIndexed { lineIndex, rowText ->
-                drawInvoiceText(canvas, rowText, xs[1] + 6f, xs[2] - 6f,
-                    firstBaseline + lineIndex * (metrics.descent - metrics.ascent), productPaint)
+        fun drawHeader(canvas: Canvas, logo: android.graphics.Bitmap?, wordmark: android.graphics.Bitmap?) {
+            canvas.drawRect(0f, 0f, designWidth, 340f, fill(deepNavy))
+            if (logo != null) {
+                val h = 250f
+                val w = h * logo.width / logo.height
+                canvas.drawBitmap(logo, null, android.graphics.RectF(45f, 12f, 45f + w, 12f + h),
+                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
             }
-            drawInvoiceText(canvas, "${item.qty}", xs[2], xs[3], baseline, p, Layout.Alignment.ALIGN_CENTER)
-            canvas.drawText(money(item.price), xs[3] + 7f, baseline, paint(textBlue, 7.7f))
-            canvas.drawText(money(item.qty * item.price), xs[4] + 7f, baseline, paint(textBlue, 7.7f))
-            currentRowTop += rowHeight
+            if (wordmark != null) {
+                val h = 122f
+                val w = h * wordmark.width / wordmark.height
+                canvas.drawBitmap(wordmark, null, android.graphics.RectF(470f, 42f, 470f + w, 42f + h),
+                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            } else {
+                drawInvoiceText(canvas, "AL NAJMA", 465f, 1045f, 135f, textPaint(78f, Color.WHITE, true))
+            }
+            drawInvoiceText(canvas, "Marqazi, Networking & Security Solutions", 470f, 1055f,
+                170f, textPaint(27f, Color.WHITE, true), Layout.Alignment.ALIGN_CENTER)
+            val centers = floatArrayOf(535f, 665f, 795f, 925f, 1030f)
+            drawInvoiceServiceIcon(canvas, 1, centers[0], 225f)
+            drawInvoiceServiceIcon(canvas, 3, centers[1], 225f)
+            drawInvoiceServiceIcon(canvas, 2, centers[2], 225f)
+            val wifi = stroke(cyan, 5f)
+            canvas.drawArc(centers[3] - 28f, 190f, centers[3] + 28f, 245f, 215f, 110f, false, wifi)
+            canvas.drawArc(centers[3] - 18f, 201f, centers[3] + 18f, 239f, 215f, 110f, false, wifi)
+            canvas.drawArc(centers[3] - 8f, 212f, centers[3] + 8f, 231f, 215f, 110f, false, wifi)
+            canvas.drawCircle(centers[3], 238f, 4f, fill(cyan))
+            for (yy in 192..238 step 15) {
+                canvas.drawRoundRect(centers[4] - 25f, yy.toFloat(), centers[4] + 25f, yy + 10f,
+                    3f, 3f, stroke(cyan, 3f))
+                canvas.drawCircle(centers[4] - 17f, yy + 5f, 2.5f, fill(cyan))
+                canvas.drawCircle(centers[4] - 9f, yy + 5f, 2.5f, fill(cyan))
+            }
+            val labels = listOf("Networking", "Marqazi", "CCTV", "Wireless", "IT Solutions")
+            labels.forEachIndexed { i, label ->
+                drawInvoiceText(canvas, label, centers[i] - 62f, centers[i] + 62f, 275f,
+                    textPaint(18f, Color.WHITE, true), Layout.Alignment.ALIGN_CENTER)
+                if (i < labels.lastIndex) canvas.drawLine(centers[i] + 65f, 190f, centers[i] + 65f, 286f, stroke(cyan, 2f))
+            }
+            val curve = android.graphics.Path().apply {
+                moveTo(0f, 270f); quadTo(545f, 405f, designWidth, 270f)
+                lineTo(designWidth, 310f); quadTo(545f, 438f, 0f, 310f); close()
+            }
+            canvas.drawPath(curve, fill(cyan))
+            val inner = android.graphics.Path().apply {
+                moveTo(0f, 280f); quadTo(545f, 408f, designWidth, 280f)
+                lineTo(designWidth, 306f); quadTo(545f, 432f, 0f, 306f); close()
+            }
+            canvas.drawPath(inner, fill(Color.WHITE))
         }
-        // Grid.
-        for (i in xs.indices) canvas.drawLine(xs[i], top, xs[i], tableBottom, line)
-        canvas.drawLine(left, top, xs.last(), top, line)
-        canvas.drawLine(left, top + headerH, xs.last(), top + headerH, line)
-        var gridY = top + headerH
-        for (r in 1..rowCount) {
-            gridY += pageRowHeights.getOrElse(r - 1) { 23f }
-            val yy = gridY
-            canvas.drawLine(left, yy, xs.last(), yy, thin)
-        }
-        canvas.drawLine(left, tableBottom, xs.last(), tableBottom, line)
 
-        if (pageIndex == pageRanges.lastIndex) {
-        // Notes on lower left and totals on lower right, on the final page only.
+        fun drawCustomerSection(canvas: Canvas) {
+            val titlePath = android.graphics.Path().apply {
+                moveTo(285f, 360f); lineTo(804f, 360f); lineTo(770f, 418f)
+                lineTo(319f, 418f); close()
+            }
+            canvas.drawPath(titlePath, fill(navy))
+            drawInvoiceText(canvas, "INVOICE", 300f, 520f, 402f, textPaint(39f, Color.WHITE, true), Layout.Alignment.ALIGN_CENTER)
+            drawInvoiceText(canvas, "فاتورة", 560f, 785f, 402f, textPaint(39f, Color.WHITE, true), Layout.Alignment.ALIGN_CENTER)
+            canvas.drawLine(38f, 392f, 274f, 392f, stroke(cyan, 4f))
+            canvas.drawLine(815f, 392f, 1050f, 392f, stroke(cyan, 4f))
+            canvas.drawCircle(275f, 392f, 7f, fill(cyan))
+            canvas.drawCircle(814f, 392f, 7f, fill(cyan))
+
+            rounded(canvas, 34f, 435f, 1055f, 630f, 25f, Color.WHITE)
+            rounded(canvas, 34f, 435f, 1055f, 488f, 22f, navy)
+            drawInvoiceText(canvas, "Customer Details", 64f, 470f, 471f, textPaint(27f, Color.WHITE, true))
+            drawInvoiceText(canvas, "بيانات العميل", 820f, 1025f, 471f, textPaint(27f, Color.WHITE, true), Layout.Alignment.ALIGN_OPPOSITE)
+            canvas.drawRoundRect(34f, 435f, 1055f, 630f, 25f, 25f, stroke(ink, 2.5f))
+            canvas.drawLine(575f, 488f, 575f, 610f, stroke(ink, 2f))
+
+            val leftRows = listOf(
+                Triple("Customer Name:", "اسم العميل:", 520f),
+                Triple("Phone Number:", "رقم الهاتف:", 575f),
+                Triple("Address:", "العنوان:", 625f)
+            )
+            leftRows.forEach { (en, ar, y) ->
+                drawInvoiceText(canvas, en, 62f, 230f, y, textPaint(21f, ink, true))
+                canvas.drawLine(235f, y + 5f, 420f, y + 5f, stroke(grid, 1.8f))
+                drawInvoiceText(canvas, ar, 435f, 545f, y, textPaint(21f, ink, true), Layout.Alignment.ALIGN_OPPOSITE)
+            }
+            val invoiceNo = currentInvoiceNo.ifBlank { "AN-" + System.currentTimeMillis().toString().takeLast(6) }
+            val rightRows = listOf(
+                Triple("Invoice No:", "رقم الفاتورة:", 520f),
+                Triple("Invoice Date:", "تاريخ الفاتورة:", 575f)
+            )
+            rightRows.forEachIndexed { i, row ->
+                val (en, ar, y) = row
+                drawInvoiceText(canvas, en, 600f, 735f, y, textPaint(21f, ink, true))
+                val lineStart = 740f
+                val lineEnd = 890f
+                canvas.drawLine(lineStart, y + 5f, lineEnd, y + 5f, stroke(grid, 1.8f))
+                drawInvoiceText(canvas, ar, 900f, 1030f, y, textPaint(21f, ink, true), Layout.Alignment.ALIGN_OPPOSITE)
+                val v = if (i == 0) invoiceNo else invoiceDate
+                drawInvoiceText(canvas, v, lineStart, lineEnd, y - 1f, textPaint(19f, ink), Layout.Alignment.ALIGN_CENTER)
+            }
+            drawInvoiceText(canvas, customer, 235f, 420f, 520f, textPaint(18f, ink), Layout.Alignment.ALIGN_CENTER)
+            drawInvoiceText(canvas, customerPhone, 235f, 420f, 575f, textPaint(18f, ink), Layout.Alignment.ALIGN_CENTER)
+            drawInvoiceText(canvas, customerAddress, 235f, 420f, 625f, textPaint(18f, ink), Layout.Alignment.ALIGN_CENTER)
+        }
+
+        fun drawTable(canvas: Canvas, pageItemsNow: List<InvoiceLine>, pageOffset: Int) {
+            val x = floatArrayOf(36f, 127f, 580f, 692f, 890f, 1053f)
+            val tableTop = 650f
+            val headerH = 76f
+            val rowH = 58f
+            val tableBottom = tableTop + headerH + rowH * 5f
+            rounded(canvas, x[0], tableTop, x.last(), tableBottom, 20f, Color.WHITE)
+            rounded(canvas, x[0], tableTop, x.last(), tableTop + headerH, 18f, navy)
+            val headers = listOf(
+                "No." to "م",
+                "Description" to "الوصف",
+                "Qty" to "الكمية",
+                "Unit Price (KWD)" to "سعر الوحدة (د.ك)",
+                "Total (KWD)" to "الإجمالي (د.ك)"
+            )
+            headers.forEachIndexed { i, pair ->
+                bilingual(canvas, pair.first, pair.second, x[i] + 4f, x[i + 1] - 4f,
+                    tableTop + 31f, 21f, true)
+            }
+            for (r in 0 until 5) {
+                val y1 = tableTop + headerH + r * rowH
+                val y2 = y1 + rowH
+                if (r % 2 == 1) canvas.drawRect(x[0], y1, x.last(), y2, fill(pale))
+                canvas.drawLine(x[0], y2, x.last(), y2, stroke(grid, 1.5f))
+                if (r < pageItemsNow.size) {
+                    val item = pageItemsNow[r]
+                    val baseline = y1 + 35f
+                    drawInvoiceText(canvas, (pageOffset + r + 1).toString(), x[0], x[1], baseline,
+                        textPaint(22f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                    drawInvoiceText(canvas, item.product.name, x[1] + 20f, x[2] - 12f, y1 + 28f,
+                        textPaint(21f, ink, true))
+                    val detail = invoiceProductDetails(item.product)
+                    if (detail.isNotBlank()) drawInvoiceText(canvas, detail, x[1] + 20f, x[2] - 12f,
+                        y1 + 51f, textPaint(17f, ink))
+                    drawInvoiceText(canvas, item.qty.toString(), x[2], x[3], baseline,
+                        textPaint(22f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                    drawInvoiceText(canvas, money(item.price), x[3], x[4], baseline,
+                        textPaint(21f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                    drawInvoiceText(canvas, money(item.qty * item.price), x[4], x[5], baseline,
+                        textPaint(21f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                } else {
+                    drawInvoiceText(canvas, (pageOffset + r + 1).toString(), x[0], x[1], y1 + 35f,
+                        textPaint(22f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                }
+            }
+            for (i in x.indices) canvas.drawLine(x[i], tableTop, x[i], tableBottom, stroke(grid, 1.6f))
+            canvas.drawRoundRect(x[0], tableTop, x.last(), tableBottom, 20f, 20f, stroke(ink, 2.5f))
+        }
+
+        fun drawTotalsAndSignatures(canvas: Canvas) {
             val subtotal = lines.sumOf { it.qty * it.price }
             val service = serviceCharge.coerceAtLeast(0.0)
-            val grossAmount = subtotal + service
-            val discountAmount = grossAmount * discountPercent / 100.0
-            val grandTotal = grossAmount - discountAmount
-
-        canvas.drawCircle(45f, totalsTop + 25f, 8f, paint(blue, 8f, true))
-        canvas.drawText("i", 42.5f, totalsTop + 28f, paint(Color.WHITE, 10f, true))
-        drawInvoiceText(canvas, if (arabic) "ملاحظات:" else "Notes:", 62f, 320f,
-            totalsTop + 23f, paint(blue, 9f, true))
-        drawInvoiceText(canvas, if (arabic) "شكراً لثقتكم بنا" else "Thank you for your business!", 62f, 320f,
-            totalsTop + 41f, paint(textBlue, 8.5f))
-
-        val tx = 346f
-        val tw = 221f
-        val rh = 20f
-            val totalRows = if (arabic) listOf(
-                "المجموع الفرعي" to money(subtotal),
-                "رسوم الخدمة" to money(service),
-                "الخصم (${String.format(Locale.US, "%.3f", discountPercent)}%)" to money(discountAmount),
-                "الإجمالي النهائي" to "${currency} ${money(grandTotal)}"
-            ) else listOf(
-                "Subtotal" to money(subtotal),
-                "Service Charges" to money(service),
-                "Discount (${String.format(Locale.US, "%.3f", discountPercent)}%)" to money(discountAmount),
-                "Grand Total" to "${currency} ${money(grandTotal)}"
+            val gross = subtotal + service
+            val discount = gross * discountPercent / 100.0
+            val grand = gross - discount
+            val x1 = 430f
+            val x2 = 1054f
+            val top = 975f
+            val rowH = 47f
+            rounded(canvas, x1, top, x2, top + rowH * 4f, 24f, Color.WHITE)
+            val rows = listOf(
+                Triple("Subtotal:", "المجموع الفرعي:", currency + " " + money(subtotal)),
+                Triple("Service Charge:", "رسوم الخدمة:", currency + " " + money(service)),
+                Triple("Discount:", "الخصم:", currency + " " + money(discount)),
+                Triple("Grand Total:", "الإجمالي الكلي:", currency + " " + money(grand))
             )
-        val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = android.graphics.LinearGradient(tx, totalsTop, tx + tw, totalsTop + rh * 3,
-                Color.rgb(0, 139, 222), Color.rgb(0, 193, 231), android.graphics.Shader.TileMode.CLAMP)
-        }
-        canvas.drawRoundRect(tx, totalsTop, tx + tw, totalsTop + rh * 4, 7f, 7f, paint(Color.WHITE, 1f))
-        canvas.save()
-        val panelClip = android.graphics.Path().apply { addRoundRect(tx, totalsTop, tx + tw, totalsTop + rh * 4, 7f, 7f, android.graphics.Path.Direction.CW) }
-        canvas.clipPath(panelClip)
-        canvas.drawRect(tx, totalsTop, tx + tw, totalsTop + rh * 3, panelPaint)
-        canvas.drawRect(tx, totalsTop + rh * 3, tx + tw, totalsTop + rh * 4, paint(Color.rgb(5, 38, 91), 1f))
-        canvas.restore()
-        totalRows.forEachIndexed { i, pair ->
-            val yy = totalsTop + i * rh
-            val isTotal = i == totalRows.lastIndex
-            val textColor = Color.WHITE
-            drawInvoiceText(canvas, pair.first, tx + 8f, tx + 125f - 8f, yy + 13.5f,
-                paint(textColor, if (isTotal) 9.2f else 8.5f, isTotal))
-            val amountPaint = paint(textColor, if (isTotal) 9.2f else 8.5f, true)
-            val amountWidth = amountPaint.measureText(pair.second)
-            canvas.drawText(pair.second, tx + tw - amountWidth - 7f, yy + 13.5f, amountPaint)
-            if (i > 0) canvas.drawLine(tx + 1f, yy, tx + tw - 1f, yy,
-                Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(75, 255, 255, 255); strokeWidth = 0.5f })
-        }
-        val panelOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = gridBlue
-            strokeWidth = 0.8f
-            style = Paint.Style.STROKE
-        }
-        canvas.drawRoundRect(tx, totalsTop, tx + tw, totalsTop + rh * 4, 7f, 7f, panelOutline)
+            rows.forEachIndexed { i, row ->
+                val y = top + i * rowH
+                if (i == 3) rounded(canvas, x1, y, x2, y + rowH, 18f, navy)
+                else if (i > 0) canvas.drawLine(x1 + 2f, y, x2 - 2f, y, stroke(grid, 1.2f))
+                val color = if (i == 3) Color.WHITE else ink
+                drawInvoiceText(canvas, row.first, x1 + 22f, x1 + 190f, y + 31f,
+                    textPaint(if (i == 3) 25f else 21f, color, true))
+                drawInvoiceText(canvas, row.second, x1 + 195f, x1 + 405f, y + 31f,
+                    textPaint(if (i == 3) 23f else 20f, color, true), Layout.Alignment.ALIGN_CENTER)
+                drawInvoiceText(canvas, row.third, x1 + 410f, x2 - 15f, y + 31f,
+                    textPaint(if (i == 3) 25f else 21f, color, true), Layout.Alignment.ALIGN_OPPOSITE)
+            }
+            canvas.drawRoundRect(x1, top, x2, top + rowH * 4f, 24f, 24f, stroke(ink, 2.5f))
+            canvas.drawLine(95f, 1195f, 465f, 1195f, stroke(ink, 2.2f))
+            canvas.drawLine(625f, 1195f, 995f, 1195f, stroke(ink, 2.2f))
+            bilingual(canvas, "Customer Signature", "توقيع العميل", 95f, 465f, 1225f, 22f, true)
+            bilingual(canvas, "Authorized Signature", "توقيع المفوض", 625f, 995f, 1225f, 22f, true)
         }
 
-        canvas.drawLine(28f, footerY, 567f, footerY, thin)
-        val footerLabels = if (arabic) listOf("مركزي", "كاميرات مراقبة", "شبكات", "إنتركم")
-            else listOf("INTERCOM", "NETWORKING", "CCTV", "SMATV")
-        val footerCenters = floatArrayOf(96f, 230f, 364f, 498f)
-        footerCenters.forEachIndexed { i, center ->
-            drawInvoiceServiceIcon(canvas, if (arabic) 3 - i else i, center, footerY + 16f)
-            drawInvoiceText(canvas, footerLabels[i], center - 52f, center + 52f, footerY + 39f,
-                paint(textBlue, 7.3f, true), Layout.Alignment.ALIGN_CENTER)
-            if (i < footerCenters.lastIndex) canvas.drawLine(center + 67f, footerY + 8f, center + 67f, footerY + 43f, line)
+        fun drawFooter(canvas: Canvas) {
+            val wave = android.graphics.Path().apply {
+                moveTo(0f, 1270f); quadTo(545f, 1198f, designWidth, 1270f)
+                lineTo(designWidth, 1536f); lineTo(0f, 1536f); close()
+            }
+            canvas.drawPath(wave, fill(deepNavy))
+            val cyanWave = android.graphics.Path().apply {
+                moveTo(0f, 1270f); quadTo(545f, 1198f, designWidth, 1270f)
+                lineTo(designWidth, 1290f); quadTo(545f, 1218f, 0f, 1290f); close()
+            }
+            canvas.drawPath(cyanWave, fill(cyan))
+            val labels = listOf(
+                "Networking" to "الشبكات",
+                "SMATV" to "مركزي",
+                "Security" to "أمنية",
+                "CCTV" to "مراقبة"
+            )
+            val centers = floatArrayOf(245f, 465f, 685f, 905f)
+            labels.forEachIndexed { i, pair ->
+                bilingual(canvas, pair.first, pair.second, centers[i] - 95f, centers[i] + 95f,
+                    1365f, 26f, true)
+                if (i < labels.lastIndex) canvas.drawLine(centers[i] + 110f, 1350f,
+                    centers[i] + 110f, 1430f, stroke(cyan, 2.2f))
+            }
+            drawInvoiceText(canvas, "+965 66995128   |   +965 99467523", 120f, 970f, 1490f,
+                textPaint(34f, Color.WHITE, true), Layout.Alignment.ALIGN_CENTER)
         }
 
-        doc.finishPage(page)
+        val logo = BitmapFactory.decodeResource(resources, R.drawable.alnajma_logo)
+        val wordmark = BitmapFactory.decodeResource(resources, R.drawable.alnajma_invoice_wordmark)
+        try {
+            pageItems.forEachIndexed { pageIndex, itemsForPage ->
+                val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIndex + 1).create())
+                val canvas = page.canvas
+                canvas.drawColor(Color.WHITE)
+                canvas.save()
+                canvas.scale(scale, scale)
+                drawHeader(canvas, logo, wordmark)
+                drawCustomerSection(canvas)
+                drawTable(canvas, itemsForPage, pageIndex * 5)
+                if (pageIndex == pageItems.lastIndex) drawTotalsAndSignatures(canvas)
+                drawFooter(canvas)
+                canvas.restore()
+                doc.finishPage(page)
+            }
+        } catch (e: Exception) {
+            doc.close()
+            logo?.recycle()
+            wordmark?.recycle()
+            toast("Could not generate invoice PDF: " + e.message)
+            return
         }
+        logo?.recycle()
+        wordmark?.recycle()
+
         val dir = File(cacheDir, "shared").apply { mkdirs() }
         val safeCustomer = customer.trim()
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .replace(Regex("\\s+"), "_")
             .ifBlank { "Customer" }
-
         val safeInvoiceNo = currentInvoiceNo.trim()
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .ifBlank { "Invoice" }
-
-        val languageSuffix = if (arabic) "_AR" else ""
-
-        val file = File(
-            dir,
-            "${safeCustomer}_${safeInvoiceNo}${languageSuffix}.pdf"
-        )
+        val file = File(dir, safeCustomer + "_" + safeInvoiceNo + ".pdf")
         try {
             FileOutputStream(file).use { doc.writeTo(it) }
             doc.close()
@@ -2750,9 +2789,10 @@ class MainActivity : ComponentActivity() {
                         customerAddress, phone1, phone2, currency, lines, serviceCharge, discountPercent, file.absolutePath)
                 }
             }
-            showInvoicePreview(file, arabic)
+            showInvoicePreview(file, false)
         } catch (e: Exception) {
-            doc.close(); toast("PDF export failed: ${e.message}")
+            doc.close()
+            toast("Could not save invoice PDF: " + e.message)
         }
     }
 
