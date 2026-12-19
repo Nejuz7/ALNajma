@@ -2478,6 +2478,40 @@ class MainActivity : ComponentActivity() {
             drawInvoiceText(canvas, ar, left, right, y + 27f, textPaint(size, ink, bold), Layout.Alignment.ALIGN_CENTER)
         }
 
+        // Draw monetary values with a small visual gap around the decimal point.
+        // The underlying value remains the standard 3-decimal KWD string.
+        fun drawMoneyText(
+            canvas: Canvas,
+            value: String,
+            left: Float,
+            right: Float,
+            baseline: Float,
+            paint: Paint,
+            alignment: Layout.Alignment = Layout.Alignment.ALIGN_CENTER
+        ) {
+            val decimalIndex = value.lastIndexOf('.')
+            if (decimalIndex <= 0 || decimalIndex == value.lastIndex) {
+                drawInvoiceText(canvas, value, left, right, baseline, paint, alignment)
+                return
+            }
+            val whole = value.substring(0, decimalIndex)
+            val fraction = value.substring(decimalIndex + 1)
+            val gap = 3.5f
+            val wholeWidth = paint.measureText(whole)
+            val dotWidth = paint.measureText(".")
+            val fractionWidth = paint.measureText(fraction)
+            val totalWidth = wholeWidth + gap + dotWidth + gap + fractionWidth
+            val startX = when (alignment) {
+                Layout.Alignment.ALIGN_CENTER -> left + (right - left - totalWidth) / 2f
+                Layout.Alignment.ALIGN_OPPOSITE -> right - totalWidth
+                else -> left
+            }
+            canvas.drawText(whole, startX, baseline, paint)
+            val dotX = startX + wholeWidth + gap
+            canvas.drawText(".", dotX, baseline, paint)
+            canvas.drawText(fraction, dotX + dotWidth + gap, baseline, paint)
+        }
+
         fun drawHeader(canvas: Canvas, logo: android.graphics.Bitmap?, wordmark: android.graphics.Bitmap?) {
             canvas.drawRect(0f, 0f, designWidth, 340f, fill(deepNavy))
             if (logo != null) {
@@ -2606,9 +2640,9 @@ class MainActivity : ComponentActivity() {
                         y1 + 30f, textPaint(11f, ink))
                     drawInvoiceText(canvas, item.qty.toString(), x[2], x[3], baseline,
                         textPaint(17f, ink, true), Layout.Alignment.ALIGN_CENTER)
-                    drawInvoiceText(canvas, money(item.price), x[3], x[4], baseline,
+                    drawMoneyText(canvas, money(item.price), x[3] + 5f, x[4] - 5f, baseline,
                         textPaint(16f, ink, true), Layout.Alignment.ALIGN_CENTER)
-                    drawInvoiceText(canvas, money(item.qty * item.price), x[4], x[5], baseline,
+                    drawMoneyText(canvas, money(item.qty * item.price), x[4] + 5f, x[5] - 5f, baseline,
                         textPaint(16f, ink, true), Layout.Alignment.ALIGN_CENTER)
                 } else {
                     drawInvoiceText(canvas, (pageOffset + r + 1).toString(), x[0], x[1], y1 + 23f,
@@ -2645,7 +2679,7 @@ class MainActivity : ComponentActivity() {
                     textPaint(if (i == 3) 25f else 21f, color, true))
                 drawInvoiceText(canvas, row.second, x1 + 195f, x1 + 405f, y + 31f,
                     textPaint(if (i == 3) 23f else 20f, color, true), Layout.Alignment.ALIGN_CENTER)
-                drawInvoiceText(canvas, row.third, x1 + 410f, x2 - 15f, y + 31f,
+                drawMoneyText(canvas, row.third, x1 + 410f, x2 - 15f, y + 31f,
                     textPaint(if (i == 3) 25f else 21f, color, true), Layout.Alignment.ALIGN_OPPOSITE)
             }
             canvas.drawRoundRect(x1, top, x2, top + rowH * 4f, 24f, 24f, stroke(ink, 2.5f))
