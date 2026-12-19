@@ -2338,87 +2338,38 @@ class MainActivity : ComponentActivity() {
         canvas.restore()
     }
 
-    private fun drawInvoiceServiceIcon(canvas: Canvas, kind: Int, centerX: Float, centerY: Float) {
-        val navyStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(8, 43, 89); style = Paint.Style.STROKE; strokeWidth = 3.2f
-            strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    /**
+     * Draws an optional PNG from res/drawable-nodpi. Resource lookup is by name so
+     * the project still compiles before the optional artwork files are added.
+     * PNG pixels are drawn without tinting, preserving their original RGBA colours.
+     */
+    private fun drawInvoicePngIcon(
+        canvas: Canvas,
+        resourceName: String,
+        centerX: Float,
+        centerY: Float,
+        width: Float,
+        height: Float
+    ) {
+        val resourceId = resources.getIdentifier(resourceName, "drawable", packageName)
+        if (resourceId == 0) return
+
+        val bitmap = BitmapFactory.decodeResource(resources, resourceId) ?: return
+        try {
+            val destination = android.graphics.RectF(
+                centerX - width / 2f,
+                centerY - height / 2f,
+                centerX + width / 2f,
+                centerY + height / 2f
+            )
+            val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                isFilterBitmap = true
+                isDither = true
+            }
+            canvas.drawBitmap(bitmap, null, destination, bitmapPaint)
+        } finally {
+            bitmap.recycle()
         }
-        val blueStroke = Paint(navyStroke).apply { color = Color.rgb(0, 120, 201); strokeWidth = 2.3f }
-        val cyanStroke = Paint(navyStroke).apply { color = Color.rgb(0, 174, 231); strokeWidth = 2.4f }
-        val paleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(234, 248, 255); style = Paint.Style.FILL }
-        val blueFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(211, 241, 255); style = Paint.Style.FILL }
-        val cyanFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(0, 174, 231); style = Paint.Style.FILL }
-        val navyFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(8, 43, 89); style = Paint.Style.FILL }
-        val path = android.graphics.Path()
-        canvas.save()
-        canvas.translate(centerX, centerY)
-        canvas.scale(0.40f, 0.40f)
-        when (kind) {
-            0 -> { // Wall-mounted video intercom: display, camera, speaker and call button.
-                canvas.drawRoundRect(-18f, -29f, 18f, 29f, 5f, 5f, paleFill)
-                canvas.drawRoundRect(-18f, -29f, 18f, 29f, 5f, 5f, navyStroke)
-                canvas.drawRoundRect(-12f, -22f, 12f, 7f, 2.5f, 2.5f, blueFill)
-                canvas.drawRoundRect(-12f, -22f, 12f, 7f, 2.5f, 2.5f, blueStroke)
-                canvas.drawCircle(0f, -15f, 3.4f, navyFill)
-                canvas.drawCircle(0f, -15f, 1.4f, cyanFill)
-                path.reset(); path.moveTo(-8f, 2f); path.quadTo(-6f, -7f, 0f, -7f); path.quadTo(6f, -7f, 8f, 2f)
-                canvas.drawPath(path, blueStroke)
-                canvas.drawLine(-8f, 12f, -4f, 12f, blueStroke); canvas.drawLine(-1f, 12f, 3f, 12f, blueStroke)
-                canvas.drawLine(6f, 12f, 9f, 12f, blueStroke)
-                canvas.drawCircle(0f, 21f, 4.5f, cyanFill); canvas.drawCircle(0f, 21f, 4.5f, navyStroke)
-                canvas.drawLine(-18f, -13f, -22f, -13f, cyanStroke)
-            }
-            1 -> { // Eight-port managed Ethernet switch with port windows and link LEDs.
-                path.reset(); path.moveTo(-28f, -13f); path.lineTo(-21f, -21f); path.lineTo(27f, -21f)
-                path.lineTo(20f, -13f); path.close(); canvas.drawPath(path, blueFill); canvas.drawPath(path, navyStroke)
-                canvas.drawRoundRect(-28f, -13f, 20f, 19f, 3f, 3f, paleFill)
-                canvas.drawRoundRect(-28f, -13f, 20f, 19f, 3f, 3f, navyStroke)
-                path.reset(); path.moveTo(20f, -13f); path.lineTo(27f, -21f); path.lineTo(27f, 11f); path.lineTo(20f, 19f)
-                path.close(); canvas.drawPath(path, blueFill); canvas.drawPath(path, navyStroke)
-                for (port in 0 until 8) {
-                    val x = -23f + port * 5.1f
-                    canvas.drawRoundRect(x, -7f, x + 3.6f, 3f, 0.8f, 0.8f, navyFill)
-                    canvas.drawLine(x + 0.8f, -4f, x + 2.8f, -4f, cyanStroke)
-                    canvas.drawCircle(x + 1.8f, 10f, 0.9f, if (port % 2 == 0) cyanFill else blueFill)
-                }
-                canvas.drawLine(9f, 10f, 16f, 10f, blueStroke)
-                canvas.drawCircle(11f, -17f, 1.5f, cyanFill); canvas.drawCircle(16f, -17f, 1.5f, navyFill)
-                canvas.drawLine(-3f, 23f, -3f, 27f, blueStroke); canvas.drawLine(-8f, 27f, 2f, 27f, navyStroke)
-            }
-            2 -> { // Bullet surveillance camera with lens stack and mounting bracket.
-                path.reset(); path.moveTo(-23f, -12f); path.lineTo(12f, -12f); path.quadTo(19f, -12f, 20f, -5f)
-                path.lineTo(20f, 5f); path.quadTo(19f, 12f, 12f, 12f); path.lineTo(-23f, 12f)
-                path.quadTo(-27f, 12f, -27f, 7f); path.lineTo(-27f, -7f); path.quadTo(-27f, -12f, -23f, -12f)
-                path.close(); canvas.drawPath(path, paleFill); canvas.drawPath(path, navyStroke)
-                canvas.drawRoundRect(-24f, -12f, -17f, 12f, 2f, 2f, blueFill)
-                canvas.drawRoundRect(-24f, -12f, -17f, 12f, 2f, 2f, blueStroke)
-                canvas.drawCircle(-20.5f, 0f, 5.4f, navyFill); canvas.drawCircle(-20.5f, 0f, 3.7f, blueStroke)
-                canvas.drawCircle(-20.5f, 0f, 1.8f, cyanFill)
-                canvas.drawLine(-10f, -5f, 8f, -5f, blueStroke); canvas.drawLine(-10f, 5f, 8f, 5f, blueStroke)
-                canvas.drawLine(-5f, -15f, -5f, -20f, navyStroke); canvas.drawLine(-13f, -20f, 3f, -20f, navyStroke)
-                canvas.drawLine(4f, 12f, 4f, 20f, navyStroke); canvas.drawLine(-4f, 20f, 13f, 20f, navyStroke)
-                canvas.drawCircle(12f, 0f, 1.7f, cyanFill)
-            }
-            else -> { // Offset-feed satellite dish, LNB, strut and broadcast signal arcs.
-                path.reset(); path.moveTo(-24f, -24f); path.quadTo(-21f, 7f, 5f, 18f)
-                path.quadTo(25f, 4f, 22f, -27f); path.quadTo(5f, -9f, -24f, -24f)
-                path.close(); canvas.drawPath(path, blueFill); canvas.drawPath(path, navyStroke)
-                path.reset(); path.moveTo(-18f, -18f); path.quadTo(-8f, -1f, 10f, 8f)
-                canvas.drawPath(path, blueStroke)
-                path.reset(); path.moveTo(-12f, -20f); path.quadTo(2f, -3f, 15f, -1f)
-                canvas.drawPath(path, cyanStroke)
-                canvas.drawLine(4f, 13f, 19f, 27f, navyStroke)
-                canvas.drawLine(15f, 24f, 23f, 24f, blueStroke)
-                canvas.drawRoundRect(20f, 21f, 28f, 27f, 2f, 2f, cyanFill)
-                canvas.drawRoundRect(20f, 21f, 28f, 27f, 2f, 2f, navyStroke)
-                canvas.drawLine(20f, 24f, 17f, 24f, navyStroke)
-                canvas.drawLine(0f, 18f, -2f, 27f, navyStroke); canvas.drawLine(-9f, 27f, 7f, 27f, navyStroke)
-                canvas.drawArc(-4f, -36f, 21f, -11f, 232f, 106f, false, cyanStroke)
-                canvas.drawArc(-10f, -40f, 28f, -2f, 232f, 106f, false, blueStroke)
-                canvas.drawCircle(19f, -24f, 2f, cyanFill)
-            }
-        }
-        canvas.restore()
     }
 
     private fun drawInvoiceNetworkBackground(canvas: Canvas, pageWidth: Float, pageHeight: Float) {
@@ -2546,20 +2497,11 @@ class MainActivity : ComponentActivity() {
             drawInvoiceText(canvas, "Marqazi, Networking & Security Solutions", 470f, 1055f,
                 170f, textPaint(27f, Color.WHITE, true), Layout.Alignment.ALIGN_CENTER)
             val centers = floatArrayOf(535f, 665f, 795f, 925f, 1030f)
-            drawInvoiceServiceIcon(canvas, 1, centers[0], 225f)
-            drawInvoiceServiceIcon(canvas, 3, centers[1], 225f)
-            drawInvoiceServiceIcon(canvas, 2, centers[2], 225f)
-            val wifi = stroke(cyan, 5f)
-            canvas.drawArc(centers[3] - 28f, 190f, centers[3] + 28f, 245f, 215f, 110f, false, wifi)
-            canvas.drawArc(centers[3] - 18f, 201f, centers[3] + 18f, 239f, 215f, 110f, false, wifi)
-            canvas.drawArc(centers[3] - 8f, 212f, centers[3] + 8f, 231f, 215f, 110f, false, wifi)
-            canvas.drawCircle(centers[3], 238f, 4f, fill(cyan))
-            for (yy in 192..238 step 15) {
-                canvas.drawRoundRect(centers[4] - 25f, yy.toFloat(), centers[4] + 25f, yy + 10f,
-                    3f, 3f, stroke(cyan, 3f))
-                canvas.drawCircle(centers[4] - 17f, yy + 5f, 2.5f, fill(cyan))
-                canvas.drawCircle(centers[4] - 9f, yy + 5f, 2.5f, fill(cyan))
-            }
+            drawInvoicePngIcon(canvas, "invoice_icon_networking", centers[0], 225f, 58f, 58f)
+            drawInvoicePngIcon(canvas, "invoice_icon_smatv", centers[1], 225f, 58f, 58f)
+            drawInvoicePngIcon(canvas, "invoice_icon_cctv", centers[2], 225f, 58f, 58f)
+            drawInvoicePngIcon(canvas, "invoice_icon_wireless", centers[3], 225f, 58f, 58f)
+            drawInvoicePngIcon(canvas, "invoice_icon_it_solutions", centers[4], 225f, 58f, 58f)
             val labels = listOf("Networking", "Marqazi", "CCTV", "Wireless", "IT Solutions")
             labels.forEachIndexed { i, label ->
                 drawInvoiceText(canvas, label, centers[i] - 62f, centers[i] + 62f, 275f,
