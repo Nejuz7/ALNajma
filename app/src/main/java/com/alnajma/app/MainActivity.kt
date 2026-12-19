@@ -2213,7 +2213,7 @@ class MainActivity : ComponentActivity() {
                 val itemQuantity = quantity.text.toString().toIntOrNull() ?: 0
                 val itemPrice = price.text.toString().trim().toDoubleOrNull()
                 if (itemName.isBlank() || itemQuantity <= 0 || itemPrice == null || !itemPrice.isFinite() || itemPrice < 0.0) {
-                    toast("Enter a name, description, quantity, and valid unit price")
+                    toast("Enter an item name, a valid quantity, and a valid unit price. Description is optional.")
                     return@setOnClickListener
                 }
                 val selectedCategory = category.selectedItem?.toString() ?: "Custom Devices"
