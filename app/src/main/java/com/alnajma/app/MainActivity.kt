@@ -492,7 +492,7 @@ class MainActivity : ComponentActivity() {
     private var customer = ""
     private var invoiceDate = SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date())
     private var phone1 = "+96566995128"
-    private var phone2 = "+96566679720"
+    private var phone2 = "+96599467523"
     private var customerPhone = ""
     private var customerAddress = ""
     private var currentInvoiceNo = ""
@@ -2582,7 +2582,7 @@ class MainActivity : ComponentActivity() {
         drawInvoiceText(canvas, firstContact, 38f, 197f, 119f, contactName)
         canvas.drawText("+965 66995128", 38f, 132f, contactPhone)
         drawInvoiceText(canvas, secondContact, 38f, 197f, 151f, contactName)
-        canvas.drawText("+965 66679720", 38f, 164f, contactPhone)
+        canvas.drawText("+965 99467523", 38f, 164f, contactPhone)
 
         val invoiceNo = currentInvoiceNo.ifBlank { "AN-${System.currentTimeMillis().toString().takeLast(6)}" }
         drawInvoiceText(canvas, if (arabic) "العميل" else "CUSTOMER", 220f, 387f, 119f, label)
