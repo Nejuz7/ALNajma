@@ -2494,7 +2494,7 @@ class MainActivity : ComponentActivity() {
         val pageHeight = 840
         val designWidth = 1089f
         val scale = pageWidth / designWidth
-        val pageItems = lines.chunked(5)
+        val pageItems = lines.chunked(10)
         val navy = Color.rgb(3, 25, 61)
         val deepNavy = Color.rgb(2, 18, 45)
         val cyan = Color.rgb(0, 190, 239)
@@ -2631,9 +2631,9 @@ class MainActivity : ComponentActivity() {
         fun drawTable(canvas: Canvas, pageItemsNow: List<InvoiceLine>, pageOffset: Int) {
             val x = floatArrayOf(36f, 127f, 580f, 692f, 890f, 1053f)
             val tableTop = 650f
-            val headerH = 76f
-            val rowH = 58f
-            val tableBottom = tableTop + headerH + rowH * 5f
+            val headerH = 60f
+            val rowH = 35f
+            val tableBottom = tableTop + headerH + rowH * 10f
             rounded(canvas, x[0], tableTop, x.last(), tableBottom, 20f, Color.WHITE)
             rounded(canvas, x[0], tableTop, x.last(), tableTop + headerH, 18f, navy)
             val headers = listOf(
@@ -2645,32 +2645,32 @@ class MainActivity : ComponentActivity() {
             )
             headers.forEachIndexed { i, pair ->
                 bilingual(canvas, pair.first, pair.second, x[i] + 4f, x[i + 1] - 4f,
-                    tableTop + 31f, 21f, true)
+                    tableTop + 23f, 16f, true)
             }
-            for (r in 0 until 5) {
+            for (r in 0 until 10) {
                 val y1 = tableTop + headerH + r * rowH
                 val y2 = y1 + rowH
                 if (r % 2 == 1) canvas.drawRect(x[0], y1, x.last(), y2, fill(pale))
                 canvas.drawLine(x[0], y2, x.last(), y2, stroke(grid, 1.5f))
                 if (r < pageItemsNow.size) {
                     val item = pageItemsNow[r]
-                    val baseline = y1 + 35f
+                    val baseline = y1 + 23f
                     drawInvoiceText(canvas, (pageOffset + r + 1).toString(), x[0], x[1], baseline,
-                        textPaint(22f, ink, true), Layout.Alignment.ALIGN_CENTER)
-                    drawInvoiceText(canvas, item.product.name, x[1] + 20f, x[2] - 12f, y1 + 28f,
-                        textPaint(21f, ink, true))
+                        textPaint(17f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                    drawInvoiceText(canvas, item.product.name, x[1] + 12f, x[2] - 8f, y1 + 16f,
+                        textPaint(15f, ink, true))
                     val detail = invoiceProductDetails(item.product)
-                    if (detail.isNotBlank()) drawInvoiceText(canvas, detail, x[1] + 20f, x[2] - 12f,
-                        y1 + 51f, textPaint(17f, ink))
+                    if (detail.isNotBlank()) drawInvoiceText(canvas, detail, x[1] + 12f, x[2] - 8f,
+                        y1 + 30f, textPaint(11f, ink))
                     drawInvoiceText(canvas, item.qty.toString(), x[2], x[3], baseline,
-                        textPaint(22f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                        textPaint(17f, ink, true), Layout.Alignment.ALIGN_CENTER)
                     drawInvoiceText(canvas, money(item.price), x[3], x[4], baseline,
-                        textPaint(21f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                        textPaint(16f, ink, true), Layout.Alignment.ALIGN_CENTER)
                     drawInvoiceText(canvas, money(item.qty * item.price), x[4], x[5], baseline,
-                        textPaint(21f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                        textPaint(16f, ink, true), Layout.Alignment.ALIGN_CENTER)
                 } else {
-                    drawInvoiceText(canvas, (pageOffset + r + 1).toString(), x[0], x[1], y1 + 35f,
-                        textPaint(22f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                    drawInvoiceText(canvas, (pageOffset + r + 1).toString(), x[0], x[1], y1 + 23f,
+                        textPaint(17f, ink, true), Layout.Alignment.ALIGN_CENTER)
                 }
             }
             for (i in x.indices) canvas.drawLine(x[i], tableTop, x[i], tableBottom, stroke(grid, 1.6f))
@@ -2685,8 +2685,8 @@ class MainActivity : ComponentActivity() {
             val grand = gross - discount
             val x1 = 430f
             val x2 = 1054f
-            val top = 975f
-            val rowH = 47f
+            val top = 1080f
+            val rowH = 35f
             rounded(canvas, x1, top, x2, top + rowH * 4f, 24f, Color.WHITE)
             val rows = listOf(
                 Triple("Subtotal:", "المجموع الفرعي:", currency + " " + money(subtotal)),
@@ -2707,21 +2707,21 @@ class MainActivity : ComponentActivity() {
                     textPaint(if (i == 3) 25f else 21f, color, true), Layout.Alignment.ALIGN_OPPOSITE)
             }
             canvas.drawRoundRect(x1, top, x2, top + rowH * 4f, 24f, 24f, stroke(ink, 2.5f))
-            canvas.drawLine(95f, 1195f, 465f, 1195f, stroke(ink, 2.2f))
-            canvas.drawLine(625f, 1195f, 995f, 1195f, stroke(ink, 2.2f))
-            bilingual(canvas, "Customer Signature", "توقيع العميل", 95f, 465f, 1225f, 22f, true)
-            bilingual(canvas, "Authorized Signature", "توقيع المفوض", 625f, 995f, 1225f, 22f, true)
+            canvas.drawLine(95f, 1255f, 465f, 1255f, stroke(ink, 2.2f))
+            canvas.drawLine(625f, 1255f, 995f, 1255f, stroke(ink, 2.2f))
+            bilingual(canvas, "Customer Signature", "توقيع العميل", 95f, 465f, 1280f, 19f, true)
+            bilingual(canvas, "Authorized Signature", "توقيع المفوض", 625f, 995f, 1280f, 19f, true)
         }
 
         fun drawFooter(canvas: Canvas) {
             val wave = android.graphics.Path().apply {
-                moveTo(0f, 1270f); quadTo(545f, 1198f, designWidth, 1270f)
+                moveTo(0f, 1350f); quadTo(545f, 1278f, designWidth, 1350f)
                 lineTo(designWidth, 1536f); lineTo(0f, 1536f); close()
             }
             canvas.drawPath(wave, fill(deepNavy))
             val cyanWave = android.graphics.Path().apply {
-                moveTo(0f, 1270f); quadTo(545f, 1198f, designWidth, 1270f)
-                lineTo(designWidth, 1290f); quadTo(545f, 1218f, 0f, 1290f); close()
+                moveTo(0f, 1350f); quadTo(545f, 1278f, designWidth, 1350f)
+                lineTo(designWidth, 1370f); quadTo(545f, 1298f, 0f, 1370f); close()
             }
             canvas.drawPath(cyanWave, fill(cyan))
             val labels = listOf(
@@ -2733,9 +2733,9 @@ class MainActivity : ComponentActivity() {
             val centers = floatArrayOf(245f, 465f, 685f, 905f)
             labels.forEachIndexed { i, pair ->
                 bilingual(canvas, pair.first, pair.second, centers[i] - 95f, centers[i] + 95f,
-                    1365f, 26f, true)
-                if (i < labels.lastIndex) canvas.drawLine(centers[i] + 110f, 1350f,
-                    centers[i] + 110f, 1430f, stroke(cyan, 2.2f))
+                    1415f, 23f, true)
+                if (i < labels.lastIndex) canvas.drawLine(centers[i] + 110f, 1400f,
+                    centers[i] + 110f, 1480f, stroke(cyan, 2.2f))
             }
             drawInvoiceText(canvas, "+965 66995128   |   +965 99467523", 120f, 970f, 1490f,
                 textPaint(34f, Color.WHITE, true), Layout.Alignment.ALIGN_CENTER)
