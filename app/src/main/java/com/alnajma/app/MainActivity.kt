@@ -2813,7 +2813,8 @@ class MainActivity : ComponentActivity() {
                 canvas.drawLine(x[0], y2, x.last(), y2, stroke(grid, 1.5f))
 
                 val baseline = y1 + 23f
-                // Draw values only for real invoice items; remaining rows are intentionally blank.
+                // Draw item values only for real invoice lines. Remaining rows are
+                // intentionally blank so every page keeps a consistent 10-row table.
                 if (r < pageItemsNow.size) {
                     val item = pageItemsNow[r]
                     drawInvoiceText(canvas, (pageOffset + r + 1).toString(), x[0], x[1], baseline,
@@ -2950,7 +2951,7 @@ class MainActivity : ComponentActivity() {
                 val headerHeight = if (showHeader) 60f else 0f
                 val rowHeight = 35f
                 val tableBottomDesign =
-                    tableTop + headerHeight + rowHeight * itemsForPage.size
+                    tableTop + headerHeight + rowHeight * maxOf(10, itemsForPage.size)
 
                 // Non-final pages end just below the final row, minimizing the
                 // apparent gap between the end of one table segment and the next.
