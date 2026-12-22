@@ -1,6 +1,8 @@
 package com.alnajma.app
 
 import android.app.AlertDialog
+import android.graphics.LinearGradient
+import android.graphics.Shader
 import android.app.DownloadManager
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
@@ -77,7 +79,7 @@ data class SavedInvoice(
 )
 
 // This is the SQLite schema version; it is independent of Gradle's app versionCode.
-private const val ALNAJMA_DATABASE_VERSION = 6
+private const val ALNAJMA_DATABASE_VERSION = 7
 private const val UPDATE_LOG_TAG = "ALNajmaUpdates"
 
 class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "alnajma.db", null, ALNAJMA_DATABASE_VERSION) {
@@ -125,6 +127,20 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
             brand TEXT DEFAULT '', category TEXT DEFAULT '')""")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_invoice_customer ON invoices(customer)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_invoice_items_invoice ON invoice_items(invoice_id)")
+        createInternalCostProfitTables(db)
+    }
+    private fun createInternalCostProfitTables(db: android.database.sqlite.SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS invoice_item_costs(
+            invoice_item_id INTEGER PRIMARY KEY,
+            purchase_cost_per_unit REAL,
+            updated_at INTEGER NOT NULL DEFAULT 0)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS invoice_expenses(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            invoice_id INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            amount REAL NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL DEFAULT 0)""")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_invoice_expenses_invoice ON invoice_expenses(invoice_id)")
     }
     override fun onUpgrade(db: android.database.sqlite.SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createHistoryTables(db)
@@ -141,6 +157,7 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
             ensureColumn(db, "invoice_items", "category", "TEXT DEFAULT ''")
         }
         if (oldVersion < 6) ensureColumn(db, "invoices", "pdf_path", "TEXT DEFAULT ''")
+        if (oldVersion < 7) createInternalCostProfitTables(db)
     }
     private fun ensureColumn(db: android.database.sqlite.SQLiteDatabase, table: String, column: String, definition: String) {
         val cursor = db.rawQuery("PRAGMA table_info($table)", null)
@@ -272,17 +289,24 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
         category: String, name: String, modelNumber: String, description: String,
         price: Double?, purchasePrice: Double? = null
     ): Product {
+        val cleanCategory = category.trim().ifBlank { "Custom Devices" }
+        val cleanName = name.trim()
         val model = modelNumber.trim()
+        // Description is intentionally optional. Store an empty string when omitted.
+        val cleanDescription = description.trim()
+        require(cleanName.isNotEmpty()) { "Item name is required" }
+        require(price == null || (price.isFinite() && price >= 0.0)) { "Selling price must be a valid non-negative amount" }
+        require(purchasePrice == null || (purchasePrice.isFinite() && purchasePrice >= 0.0)) { "Purchase price must be a valid non-negative amount" }
         val v = ContentValues().apply {
-            put("brand", "Custom"); put("category", category); put("name", name); put("model", model)
+            put("brand", "Custom"); put("category", cleanCategory); put("name", cleanName); put("model", model)
             put("resolution", "N/A"); put("audio", "N/A"); put("night", "N/A")
-            put("network", "N/A"); put("features", description)
+            put("network", "N/A"); put("features", cleanDescription)
             if (purchasePrice == null) putNull("wholesale") else put("wholesale", purchasePrice)
             if (price == null) putNull("retail") else put("retail", price)
             put("source_url", "")
         }
         val id = writableDatabase.insertOrThrow("products", null, v)
-        return Product(id, "Custom", category, name, model, "N/A", "N/A", "N/A", "N/A", description, purchasePrice, price, "")
+        return Product(id, "Custom", cleanCategory, cleanName, model, "N/A", "N/A", "N/A", "N/A", cleanDescription, purchasePrice, price, "")
     }
     fun updateCustom(
         id: Long, category: String, name: String, modelNumber: String, description: String,
@@ -370,10 +394,42 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
         }
         db.beginTransaction()
         try {
+            // Preserve internal purchase costs for unchanged products when a saved
+            // invoice is edited. Costs for replaced/new products remain unentered.
+            val preservedCosts = mutableMapOf<String, MutableList<Double>>()
+            db.rawQuery("""SELECT ii.brand, ii.model, ii.product_name, ic.purchase_cost_per_unit
+                FROM invoice_items ii JOIN invoice_item_costs ic ON ic.invoice_item_id=ii.id
+                WHERE ii.invoice_id=? ORDER BY ii.id""", arrayOf(id.toString())).use { c ->
+                while (c.moveToNext()) {
+                    if (!c.isNull(3)) {
+                        val key = "${c.getString(0).orEmpty()}|${c.getString(1).orEmpty()}|${c.getString(2).orEmpty()}"
+                        preservedCosts.getOrPut(key) { mutableListOf() }.add(c.getDouble(3))
+                    }
+                }
+            }
             db.update("invoices", invoiceValues(invoiceNo, customer, date, customerPhone, address,
                 phone1, phone2, currency, items, serviceCharge, discountPercent, pdfPath), "id=?", arrayOf(id.toString()))
+            db.delete("invoice_item_costs", "invoice_item_id IN (SELECT id FROM invoice_items WHERE invoice_id=?)", arrayOf(id.toString()))
             db.delete("invoice_items", "invoice_id=?", arrayOf(id.toString()))
             insertInvoiceItems(db, id, items)
+            val consumed = mutableMapOf<String, Int>()
+            db.rawQuery("SELECT id, brand, model, product_name FROM invoice_items WHERE invoice_id=? ORDER BY id", arrayOf(id.toString())).use { c ->
+                while (c.moveToNext()) {
+                    val itemId = c.getLong(0)
+                    val key = "${c.getString(1).orEmpty()}|${c.getString(2).orEmpty()}|${c.getString(3).orEmpty()}"
+                    val values = preservedCosts[key]
+                    val index = consumed[key] ?: 0
+                    val cost = values?.getOrNull(index)
+                    if (cost != null) {
+                        db.insertOrThrow("invoice_item_costs", null, ContentValues().apply {
+                            put("invoice_item_id", itemId)
+                            put("purchase_cost_per_unit", cost)
+                            put("updated_at", System.currentTimeMillis())
+                        })
+                        consumed[key] = index + 1
+                    }
+                }
+            }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         if (oldPath.isNotBlank() && oldPath != pdfPath) File(oldPath).delete()
@@ -385,6 +441,8 @@ class ProductDb(ctx: Context) : android.database.sqlite.SQLiteOpenHelper(ctx, "a
         }
         db.beginTransaction()
         try {
+            db.delete("invoice_item_costs", "invoice_item_id IN (SELECT id FROM invoice_items WHERE invoice_id=?)", arrayOf(id.toString()))
+            db.delete("invoice_expenses", "invoice_id=?", arrayOf(id.toString()))
             db.delete("invoice_items", "invoice_id=?", arrayOf(id.toString()))
             db.delete("invoices", "id=?", arrayOf(id.toString()))
             db.setTransactionSuccessful()
@@ -1302,32 +1360,87 @@ class MainActivity : ComponentActivity() {
 
     private fun beginGitHubUpdateCheck() {
         if (updateBusy) return
+
+        Log.i(UPDATE_LOG_TAG, "Starting GitHub update check")
+
         setUpdateBusy(true, "Checking for updates…")
-        val checkedAt = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date())
-        getSharedPreferences("app_updates", MODE_PRIVATE).edit().putString("last_checked", checkedAt).apply()
+
+        val checkedAt = SimpleDateFormat(
+            "dd MMM yyyy, HH:mm",
+            Locale.getDefault()
+        ).format(Date())
+
+        getSharedPreferences("app_updates", MODE_PRIVATE)
+            .edit()
+            .putString("last_checked", checkedAt)
+            .apply()
+
         lastCheckedView?.text = "Last checked: $checkedAt"
+
         updateExecutor.execute {
             try {
+                Log.i(UPDATE_LOG_TAG, "Requesting latest GitHub release")
+
                 val release = GitHubReleaseClient().fetchLatest()
+
+                Log.i(
+                    UPDATE_LOG_TAG,
+                    "GitHub release retrieved: ${release.versionName}, code=${release.versionCode}"
+                )
+
+                Log.i(UPDATE_LOG_TAG, "Checking installed signing certificate")
+
                 val installedCert = installedCertificateSha256()
-                if (release.signingCertificateSha256 != null && release.signingCertificateSha256 != installedCert) {
-                    throw GitHubReleaseFailure(GitHubReleaseFailure.Kind.INVALID_RELEASE, "Release signing identity did not match")
+
+                if (
+                    release.signingCertificateSha256 != null &&
+                    release.signingCertificateSha256 != installedCert
+                ) {
+                    throw GitHubReleaseFailure(
+                        GitHubReleaseFailure.Kind.INVALID_RELEASE,
+                        "Release signing identity did not match"
+                    )
                 }
+
+                Log.i(UPDATE_LOG_TAG, "Release signing certificate verified")
+
                 mainHandler.post {
                     setUpdateBusy(false)
-                    latestVersionView?.text = "Latest version: ${release.name} · ${release.versionName} (${release.versionCode})"
-                    releaseNotesView?.text = "Release notes: ${release.releaseNotes.ifBlank { "No release notes provided." }}"
+
+                    latestVersionView?.text =
+                        "Latest version: ${release.name} · ${release.versionName} (${release.versionCode})"
+
+                    releaseNotesView?.text =
+                        "Release notes: ${release.releaseNotes.ifBlank { "No release notes provided." }}"
+
                     availableRelease = release
+
                     if (GitHubReleaseParser.hasUpdate(installedVersionCode, release.versionCode)) {
+                        Log.i(UPDATE_LOG_TAG, "A newer version is available")
+
                         showUpdateStatus("Update available · published ${release.publishedAt}")
+
                         updateActionButton?.text = "Download Update"
-                        updateActionButton?.setOnClickListener { downloadAvailableUpdate() }
+                        updateActionButton?.setOnClickListener {
+                            downloadAvailableUpdate()
+                        }
                     } else {
+                        Log.i(UPDATE_LOG_TAG, "Application is already up to date")
+
                         showUpdateStatus("You are using the latest version.")
                         resetUpdateCheckButton()
                     }
                 }
+
             } catch (failure: Exception) {
+
+                // Record the complete exception and stack trace in Android Logcat.
+                Log.e(
+                    UPDATE_LOG_TAG,
+                    "GitHub update check failed: ${failure.message}",
+                    failure
+                )
+
                 mainHandler.post {
                     setUpdateBusy(false)
                     lastCheckedView?.text = "Last checked: $checkedAt"
@@ -1943,9 +2056,6 @@ class MainActivity : ComponentActivity() {
             })
         }
         watchTotals(discountField); watchTotals(serviceField)
-        listCard.addView(button("Customer & invoice history") {
-            showInvoiceHistory(customerField.text.toString().trim())
-        })
         fun syncInvoiceForm() {
             customer = customerField.text.toString()
             invoiceDate = dateField.text.toString()
@@ -1969,10 +2079,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         listCard.addView(button(if (editingInvoiceId == null) "Export PDF  ↗" else "Save corrections & export PDF  ↗") {
-            syncInvoiceForm()
-            exportPdf()
-        })
-        listCard.addView(button("Export bilingual PDF  |  تصدير فاتورة ثنائية اللغة") {
             syncInvoiceForm()
             exportPdf()
         })
@@ -2058,6 +2164,9 @@ class MainActivity : ComponentActivity() {
                     // Re-render from saved item data so older saved invoices also use
                     // sanitized custom labels and the current PDF background layers.
                     exportPdf(saveRecord = false)
+                })
+                item.addView(button("Internal Cost & Profit") {
+                    InternalCostProfitUi.show(this, db, record) { showInvoiceHistory(customerName) }
                 })
                 val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                 actions.addView(button("Edit") { loadSavedInvoice(record, duplicate = false); showBilling() },
@@ -2195,7 +2304,8 @@ class MainActivity : ComponentActivity() {
         val quantity = field("Quantity", "1", android.text.InputType.TYPE_CLASS_NUMBER)
         val price = field("Unit price (KWD)", "", android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL)
         val saveToInventory = CheckBox(this).apply {
-            text = "Also save this item to inventory"
+            text = "Save this item to Inventory for future invoices"
+            isChecked = true
             setTextColor(if (darkUiActive) Color.WHITE else ink)
         }
         val category = Spinner(this)
@@ -2212,21 +2322,35 @@ class MainActivity : ComponentActivity() {
                 val itemDescription = description.text.toString().trim()
                 val itemQuantity = quantity.text.toString().toIntOrNull() ?: 0
                 val itemPrice = price.text.toString().trim().toDoubleOrNull()
-                if (itemName.isBlank() || itemQuantity <= 0 || itemPrice == null || !itemPrice.isFinite() || itemPrice < 0.0) {
-                    toast("Enter an item name, a valid quantity, and a valid unit price. Description is optional.")
+                if (itemName.isBlank()) {
+                    name.error = "Item name is required"
+                    return@setOnClickListener
+                }
+                if (itemQuantity <= 0) {
+                    quantity.error = "Enter a quantity greater than zero"
+                    return@setOnClickListener
+                }
+                if (itemPrice == null || !itemPrice.isFinite() || itemPrice < 0.0) {
+                    price.error = "Enter a valid unit price (0 or greater)"
+                    toast("Unit price is required. Description can be left empty.")
                     return@setOnClickListener
                 }
                 val selectedCategory = category.selectedItem?.toString() ?: "Custom Devices"
-                val product = if (saveToInventory.isChecked) {
-                    db.addCustom(selectedCategory, itemName, "", itemDescription, itemPrice)
-                } else {
-                    Product(0, "Custom", "Invoice Item", itemName, "ONE-OFF-${System.currentTimeMillis()}",
-                        "N/A", "N/A", "N/A", "N/A", itemDescription, 0.0, itemPrice, "")
+                try {
+                    val product = if (saveToInventory.isChecked) {
+                        // addCustom accepts an empty description and persists it as an empty string.
+                        db.addCustom(selectedCategory, itemName, "", itemDescription, itemPrice)
+                    } else {
+                        Product(0, "Custom", "Invoice Item", itemName, "ONE-OFF-${System.currentTimeMillis()}",
+                            "N/A", "N/A", "N/A", "N/A", itemDescription, 0.0, itemPrice, "")
+                    }
+                    lines.add(InvoiceLine(product, itemQuantity, itemPrice))
+                    dialog.dismiss()
+                    onAdded()
+                    toast(if (saveToInventory.isChecked) "Added to invoice and inventory" else "Added to this invoice")
+                } catch (e: Exception) {
+                    toast("Could not save custom item: ${e.message ?: "Please try again"}")
                 }
-                lines.add(InvoiceLine(product, itemQuantity, itemPrice))
-                dialog.dismiss()
-                onAdded()
-                toast(if (saveToInventory.isChecked) "Added to invoice and inventory" else "Added to this invoice")
             }
         }
         dialog.show()
@@ -2442,10 +2566,16 @@ class MainActivity : ComponentActivity() {
 
         val doc = PdfDocument()
         val pageWidth = 595
-        val pageHeight = 840
+        val pageHeight = 930 // Taller portrait page; keep the same width.
         val designWidth = 1089f
         val scale = pageWidth / designWidth
-        val pageItems = lines.chunked(10)
+        // Keep every page to 10 items so the table has consistent, readable spacing.
+        val itemsPerPage = 10
+        val pageItems = lines.chunked(itemsPerPage)
+        // Track the real starting item number for each page.
+        val pageOffsets = pageItems.indices.map { pageIndex ->
+            pageItems.take(pageIndex).sumOf { it.size }
+        }
         val navy = Color.rgb(3, 25, 61)
         val deepNavy = Color.rgb(2, 18, 45)
         val cyan = Color.rgb(0, 190, 239)
@@ -2472,10 +2602,28 @@ class MainActivity : ComponentActivity() {
         fun rounded(canvas: Canvas, l: Float, t: Float, r: Float, b: Float, radius: Float, color: Int) {
             canvas.drawRoundRect(l, t, r, b, radius, radius, fill(color))
         }
-        fun bilingual(canvas: Canvas, en: String, ar: String, left: Float, right: Float,
-                      y: Float, size: Float = 22f, bold: Boolean = false) {
-            drawInvoiceText(canvas, en, left, right, y, textPaint(size, ink, bold), Layout.Alignment.ALIGN_CENTER)
-            drawInvoiceText(canvas, ar, left, right, y + 27f, textPaint(size, ink, bold), Layout.Alignment.ALIGN_CENTER)
+        fun bilingual(
+            canvas: Canvas,
+            en: String,
+            ar: String,
+            left: Float,
+            right: Float,
+            y: Float,
+            size: Float = 22f,
+            bold: Boolean = false,
+            color: Int = ink
+        ) {
+            drawInvoiceText(
+                canvas, en, left, right, y,
+                textPaint(size, color, bold),
+                Layout.Alignment.ALIGN_CENTER
+            )
+
+            drawInvoiceText(
+                canvas, ar, left, right, y + 27f,
+                textPaint(size, color, bold),
+                Layout.Alignment.ALIGN_CENTER
+            )
         }
 
         // Draw monetary values with a small visual gap around the decimal point.
@@ -2512,45 +2660,109 @@ class MainActivity : ComponentActivity() {
             canvas.drawText(fraction, dotX + dotWidth + gap, baseline, paint)
         }
 
-        fun drawHeader(canvas: Canvas, logo: android.graphics.Bitmap?, wordmark: android.graphics.Bitmap?) {
-            canvas.drawRect(0f, 0f, designWidth, 340f, fill(deepNavy))
+        fun drawHeader(
+            canvas: Canvas,
+            logo: android.graphics.Bitmap?,
+            wordmark: android.graphics.Bitmap?
+        ) {
+            // Dark navy header background
+            canvas.drawRect(
+                0f, 0f, designWidth, 340f,
+                fill(deepNavy)
+            )
+
+            // LEFT: Main AL NAJMA emblem
             if (logo != null) {
-                val h = 250f
-                val w = h * logo.width / logo.height
-                canvas.drawBitmap(logo, null, android.graphics.RectF(45f, 12f, 45f + w, 12f + h),
-                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                val logoHeight = 295f
+                val logoWidth = logoHeight * logo.width / logo.height
+
+                val destination = android.graphics.RectF(
+                    -15f,
+                    -15f,
+                    -15f + logoWidth,
+                    -15f + logoHeight
+                )
+
+                canvas.drawBitmap(
+                    logo,
+                    null,
+                    destination,
+                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                )
             }
+
+            // RIGHT: Complete branding banner
             if (wordmark != null) {
-                val h = 122f
-                val w = h * wordmark.width / wordmark.height
-                canvas.drawBitmap(wordmark, null, android.graphics.RectF(470f, 42f, 470f + w, 42f + h),
-                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-            } else {
-                drawInvoiceText(canvas, "AL NAJMA", 465f, 1045f, 135f, textPaint(78f, Color.WHITE, true))
+                val bannerWidth = 600f
+                val bannerHeight =
+                    bannerWidth * wordmark.height / wordmark.width
+
+                val left = 460f
+                val top = (260f - bannerHeight) / 2f + 43f
+
+                val destination = android.graphics.RectF(
+                    left,
+                    top,
+                    left + bannerWidth,
+                    top + bannerHeight
+                )
+
+                canvas.drawBitmap(
+                    wordmark,
+                    null,
+                    destination,
+                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                )
             }
-            drawInvoiceText(canvas, "Marqazi, Networking & Security Solutions", 470f, 1055f,
-                170f, textPaint(27f, Color.WHITE, true), Layout.Alignment.ALIGN_CENTER)
-            val centers = floatArrayOf(535f, 665f, 795f, 925f, 1030f)
-            drawInvoicePngIcon(canvas, "invoice_icon_networking", centers[0], 225f, 58f, 58f)
-            drawInvoicePngIcon(canvas, "invoice_icon_smatv", centers[1], 225f, 58f, 58f)
-            drawInvoicePngIcon(canvas, "invoice_icon_cctv", centers[2], 225f, 58f, 58f)
-            drawInvoicePngIcon(canvas, "invoice_icon_wireless", centers[3], 225f, 58f, 58f)
-            drawInvoicePngIcon(canvas, "invoice_icon_it_solutions", centers[4], 225f, 58f, 58f)
-            val labels = listOf("Networking", "Marqazi", "CCTV", "Wireless", "IT Solutions")
-            labels.forEachIndexed { i, label ->
-                drawInvoiceText(canvas, label, centers[i] - 62f, centers[i] + 62f, 275f,
-                    textPaint(18f, Color.WHITE, true), Layout.Alignment.ALIGN_CENTER)
-                if (i < labels.lastIndex) canvas.drawLine(centers[i] + 65f, 190f, centers[i] + 65f, 286f, stroke(cyan, 2f))
+
+            // Centered branch/location label, positioned just above the curved divider.
+            val jahraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 14f
+                color = Color.rgb(155, 185, 215)
+                typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
             }
+
+            val jahraArabicPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 18f
+                color = Color.rgb(155, 185, 215)
+                typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+
+            canvas.drawText(
+                "AL JAHRA, KUWAIT",
+                designWidth / 2f,
+                300f,
+                jahraPaint
+            )
+
+            canvas.drawText(
+                "الجهراء، الكويت",
+                designWidth / 2f,
+                320f,
+                jahraArabicPaint
+            )
+
+            // Existing cyan and white curved divider
             val curve = android.graphics.Path().apply {
-                moveTo(0f, 270f); quadTo(545f, 405f, designWidth, 270f)
-                lineTo(designWidth, 310f); quadTo(545f, 438f, 0f, 310f); close()
+                moveTo(0f, 270f)
+                quadTo(545f, 405f, designWidth, 270f)
+                lineTo(designWidth, 310f)
+                quadTo(545f, 438f, 0f, 310f)
+                close()
             }
+
             canvas.drawPath(curve, fill(cyan))
+
             val inner = android.graphics.Path().apply {
-                moveTo(0f, 280f); quadTo(545f, 408f, designWidth, 280f)
-                lineTo(designWidth, 306f); quadTo(545f, 432f, 0f, 306f); close()
+                moveTo(0f, 280f)
+                quadTo(545f, 408f, designWidth, 280f)
+                lineTo(designWidth, 306f)
+                quadTo(545f, 432f, 0f, 306f)
+                close()
             }
+
             canvas.drawPath(inner, fill(Color.WHITE))
         }
 
@@ -2567,17 +2779,17 @@ class MainActivity : ComponentActivity() {
             canvas.drawCircle(275f, 392f, 7f, fill(cyan))
             canvas.drawCircle(814f, 392f, 7f, fill(cyan))
 
-            rounded(canvas, 34f, 435f, 1055f, 630f, 25f, Color.WHITE)
+            rounded(canvas, 34f, 435f, 1055f, 640f, 25f, Color.WHITE)
             rounded(canvas, 34f, 435f, 1055f, 488f, 22f, navy)
             drawInvoiceText(canvas, "Customer Details", 64f, 470f, 471f, textPaint(27f, Color.WHITE, true))
             drawInvoiceText(canvas, "بيانات العميل", 820f, 1025f, 471f, textPaint(27f, Color.WHITE, true), Layout.Alignment.ALIGN_OPPOSITE)
-            canvas.drawRoundRect(34f, 435f, 1055f, 630f, 25f, 25f, stroke(ink, 2.5f))
-            canvas.drawLine(575f, 488f, 575f, 610f, stroke(ink, 2f))
+            canvas.drawRoundRect(34f, 435f, 1055f, 640f, 25f, 25f, stroke(ink, 2.5f))
+            canvas.drawLine(575f, 488f, 575f, 620f, stroke(ink, 2f))
 
             val leftRows = listOf(
                 Triple("Customer Name:", "اسم العميل:", 520f),
                 Triple("Phone Number:", "رقم الهاتف:", 575f),
-                Triple("Address:", "العنوان:", 625f)
+                Triple("Address:", "العنوان:", 615f)
             )
             leftRows.forEach { (en, ar, y) ->
                 drawInvoiceText(canvas, en, 62f, 230f, y, textPaint(21f, ink, true))
@@ -2601,56 +2813,78 @@ class MainActivity : ComponentActivity() {
             }
             drawInvoiceText(canvas, customer, 235f, 420f, 520f, textPaint(18f, ink), Layout.Alignment.ALIGN_CENTER)
             drawInvoiceText(canvas, customerPhone, 235f, 420f, 575f, textPaint(18f, ink), Layout.Alignment.ALIGN_CENTER)
-            drawInvoiceText(canvas, customerAddress, 235f, 420f, 625f, textPaint(18f, ink), Layout.Alignment.ALIGN_CENTER)
+            drawInvoiceText(canvas, customerAddress, 235f, 420f, 615f, textPaint(18f, ink), Layout.Alignment.ALIGN_CENTER)
         }
 
-        fun drawTable(canvas: Canvas, pageItemsNow: List<InvoiceLine>, pageOffset: Int) {
+        fun drawTable(
+            canvas: Canvas,
+            pageItemsNow: List<InvoiceLine>,
+            pageOffset: Int,
+            tableTop: Float,
+            showHeader: Boolean
+        ): Float {
             val x = floatArrayOf(36f, 127f, 580f, 692f, 890f, 1053f)
-            val tableTop = 650f
-            val headerH = 60f
+            // Use the same row height on every page so the table reads as one
+            // continuous table rather than changing density after a page break.
+            val headerH = if (showHeader) 60f else 0f
             val rowH = 35f
-            val tableBottom = tableTop + headerH + rowH * 10f
+            val displayedRowCount = maxOf(10, pageItemsNow.size)
+            //val displayedRowCount = maxOf(10, pageItemsNow.size)
+            //val displayedRowCount = pageItemsNow.size
+            val tableBottom = tableTop + headerH + rowH * displayedRowCount
+
             rounded(canvas, x[0], tableTop, x.last(), tableBottom, 20f, Color.WHITE)
-            rounded(canvas, x[0], tableTop, x.last(), tableTop + headerH, 18f, navy)
-            val headers = listOf(
-                "No." to "م",
-                "Description" to "الوصف",
-                "Qty" to "الكمية",
-                "Unit Price (KWD)" to "سعر الوحدة (د.ك)",
-                "Total (KWD)" to "الإجمالي (د.ك)"
-            )
-            headers.forEachIndexed { i, pair ->
-                bilingual(canvas, pair.first, pair.second, x[i] + 4f, x[i + 1] - 4f,
-                    tableTop + 23f, 16f, true)
+            if (showHeader) {
+                rounded(canvas, x[0], tableTop, x.last(), tableTop + headerH, 18f, navy)
+                val headers = listOf(
+                    "No." to "م",
+                    "Description" to "الوصف",
+                    "Qty" to "الكمية",
+                    "Unit Price (KWD)" to "سعر الوحدة (د.ك)",
+                    "Total (KWD)" to "الإجمالي (د.ك)"
+                )
+                headers.forEachIndexed { i, pair ->
+                    bilingual(
+                        canvas,
+                        pair.first,
+                        pair.second,
+                        x[i] + 4f,
+                        x[i + 1] - 4f,
+                        tableTop + 24f,
+                        18f,
+                        true,
+                        Color.WHITE
+                    )
+                }
             }
-            for (r in 0 until 10) {
+
+            for (r in 0 until displayedRowCount) {
                 val y1 = tableTop + headerH + r * rowH
                 val y2 = y1 + rowH
                 if (r % 2 == 1) canvas.drawRect(x[0], y1, x.last(), y2, fill(pale))
                 canvas.drawLine(x[0], y2, x.last(), y2, stroke(grid, 1.5f))
+
+                val baseline = y1 + 23f
+                // Draw item values only for real invoice lines. Remaining rows are
+                // intentionally blank so every page keeps a consistent 10-row table.
                 if (r < pageItemsNow.size) {
                     val item = pageItemsNow[r]
-                    val baseline = y1 + 23f
                     drawInvoiceText(canvas, (pageOffset + r + 1).toString(), x[0], x[1], baseline,
                         textPaint(17f, ink, true), Layout.Alignment.ALIGN_CENTER)
-                    drawInvoiceText(canvas, item.product.name, x[1] + 12f, x[2] - 8f, y1 + 16f,
-                        textPaint(15f, ink, true))
-                    val detail = invoiceProductDetails(item.product)
-                    if (detail.isNotBlank()) drawInvoiceText(canvas, detail, x[1] + 12f, x[2] - 8f,
-                        y1 + 30f, textPaint(11f, ink))
+                    drawInvoiceText(canvas, item.product.name, x[1] + 12f, x[2] - 8f,
+                        y1 + 24f, textPaint(18f, ink, true))
                     drawInvoiceText(canvas, item.qty.toString(), x[2], x[3], baseline,
-                        textPaint(17f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                        textPaint(19f, ink, true), Layout.Alignment.ALIGN_CENTER)
                     drawMoneyText(canvas, money(item.price), x[3] + 5f, x[4] - 5f, baseline,
-                        textPaint(16f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                        textPaint(18f, ink, true), Layout.Alignment.ALIGN_CENTER)
                     drawMoneyText(canvas, money(item.qty * item.price), x[4] + 5f, x[5] - 5f, baseline,
-                        textPaint(16f, ink, true), Layout.Alignment.ALIGN_CENTER)
-                } else {
-                    drawInvoiceText(canvas, (pageOffset + r + 1).toString(), x[0], x[1], y1 + 23f,
-                        textPaint(17f, ink, true), Layout.Alignment.ALIGN_CENTER)
+                        textPaint(18f, ink, true), Layout.Alignment.ALIGN_CENTER)
                 }
             }
             for (i in x.indices) canvas.drawLine(x[i], tableTop, x[i], tableBottom, stroke(grid, 1.6f))
-            canvas.drawRoundRect(x[0], tableTop, x.last(), tableBottom, 20f, 20f, stroke(ink, 2.5f))
+            // Keep the outer border the same visual weight as the normal table grid.
+            canvas.drawRoundRect(x[0], tableTop, x.last(), tableBottom, 20f, 20f, stroke(grid, 1.5f))
+            return tableBottom
         }
 
         fun drawTotalsAndSignatures(canvas: Canvas) {
@@ -2677,8 +2911,10 @@ class MainActivity : ComponentActivity() {
                 val color = if (i == 3) Color.WHITE else ink
                 drawInvoiceText(canvas, row.first, x1 + 22f, x1 + 190f, y + 31f,
                     textPaint(if (i == 3) 25f else 21f, color, true))
-                drawInvoiceText(canvas, row.second, x1 + 195f, x1 + 405f, y + 31f,
-                    textPaint(if (i == 3) 23f else 20f, color, true), Layout.Alignment.ALIGN_CENTER)
+                drawInvoiceText(canvas, row.second, x1 + 195f, x1 + 405f,
+                    y + if (i == 3) 25f else 31f,
+                    textPaint(if (i == 3) 23f else 20f, color, true),
+                    Layout.Alignment.ALIGN_CENTER)
                 drawMoneyText(canvas, row.third, x1 + 410f, x2 - 15f, y + 31f,
                     textPaint(if (i == 3) 25f else 21f, color, true), Layout.Alignment.ALIGN_OPPOSITE)
             }
@@ -2690,47 +2926,153 @@ class MainActivity : ComponentActivity() {
         }
 
         fun drawFooter(canvas: Canvas) {
+            // Taller navy footer. The curved top sits below the signature captions.
             val wave = android.graphics.Path().apply {
-                moveTo(0f, 1350f); quadTo(545f, 1278f, designWidth, 1350f)
-                lineTo(designWidth, 1536f); lineTo(0f, 1536f); close()
+                moveTo(0f, 1410f)
+                quadTo(545f, 1360f, designWidth, 1410f)
+                lineTo(designWidth, 1580f)
+                lineTo(0f, 1580f)
+                close()
             }
             canvas.drawPath(wave, fill(deepNavy))
+
             val cyanWave = android.graphics.Path().apply {
-                moveTo(0f, 1350f); quadTo(545f, 1278f, designWidth, 1350f)
-                lineTo(designWidth, 1370f); quadTo(545f, 1298f, 0f, 1370f); close()
+                moveTo(0f, 1410f)
+                quadTo(545f, 1360f, designWidth, 1410f)
+                lineTo(designWidth, 1418f)
+                quadTo(545f, 1368f, 0f, 1418f)
+                close()
             }
             canvas.drawPath(cyanWave, fill(cyan))
+
             val labels = listOf(
                 "Networking" to "الشبكات",
                 "SMATV" to "مركزي",
-                "Security" to "أمنية",
-                "CCTV" to "مراقبة"
+                "Intercom" to "إنتركم",
+                "CCTV" to "كامير"
             )
-            val centers = floatArrayOf(245f, 465f, 685f, 905f)
+            val centers = floatArrayOf(215f, 435f, 655f, 875f)
+
             labels.forEachIndexed { i, pair ->
-                bilingual(canvas, pair.first, pair.second, centers[i] - 95f, centers[i] + 95f,
-                    1415f, 23f, true)
-                if (i < labels.lastIndex) canvas.drawLine(centers[i] + 110f, 1400f,
-                    centers[i] + 110f, 1480f, stroke(cyan, 2.2f))
+                // Both language labels are inside the navy area and well above the phones.
+                bilingual(
+                    canvas,
+                    pair.first,
+                    pair.second,
+                    centers[i] - 95f,
+                    centers[i] + 95f,
+                    1435f,
+                    21f,
+                    true,
+                    Color.WHITE
+                )
+
+                if (i < labels.lastIndex) {
+                    canvas.drawLine(
+                        centers[i] + 110f,
+                        1415f,
+                        centers[i] + 110f,
+                        1490f,
+                        stroke(cyan, 2.2f)
+                    )
+                }
             }
-            drawInvoiceText(canvas, "+965 66995128   |   +965 99467523", 120f, 970f, 1490f,
-                textPaint(34f, Color.WHITE, true), Layout.Alignment.ALIGN_CENTER)
+
+            // Phone numbers have their own clear row below all service labels.
+            drawInvoiceText(
+                canvas,
+                "+96566679720   |   +96566995128",
+                120f,
+                970f,
+                1550f,
+                textPaint(34f, Color.WHITE, true),
+                Layout.Alignment.ALIGN_CENTER
+            )
         }
 
         val logo = BitmapFactory.decodeResource(resources, R.drawable.alnajma_logo)
         val wordmark = BitmapFactory.decodeResource(resources, R.drawable.alnajma_invoice_wordmark)
         try {
             pageItems.forEachIndexed { pageIndex, itemsForPage ->
-                val page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageIndex + 1).create())
+                val isFirstPage = pageIndex == 0
+                val isFinalPage = pageIndex == pageItems.lastIndex
+
+                // Use the same design coordinates on every page, but size
+                // non-final pages to the content they actually contain.
+                // This removes the large unused white area before the next page.
+                val tableTop = if (isFirstPage) 660f else 0f
+                val showHeader = isFirstPage
+                val headerHeight = if (showHeader) 60f else 0f
+                val rowHeight = 35f
+                val tableBottomDesign =
+                    tableTop + headerHeight + rowHeight * maxOf(10, itemsForPage.size)
+
+                // Non-final pages end just below the final row, minimizing the
+                // apparent gap between the end of one table segment and the next.
+                // The final page stays full-height for totals, signatures and footer.
+                val pageHeightForThisPage = if (isFinalPage) {
+                    pageHeight
+                } else {
+                    // End the page at the table boundary, allowing only enough
+                    // room for the thick separator stroke to remain visible.
+                    kotlin.math.ceil((tableBottomDesign + 2.25f) * scale).toInt()
+                }
+
+                val page = doc.startPage(
+                    PdfDocument.PageInfo.Builder(
+                        pageWidth,
+                        pageHeightForThisPage,
+                        pageIndex + 1
+                    ).create()
+                )
+
                 val canvas = page.canvas
                 canvas.drawColor(Color.WHITE)
+
                 canvas.save()
                 canvas.scale(scale, scale)
-                drawHeader(canvas, logo, wordmark)
-                drawCustomerSection(canvas)
-                drawTable(canvas, itemsForPage, pageIndex * 5)
-                if (pageIndex == pageItems.lastIndex) drawTotalsAndSignatures(canvas)
-                drawFooter(canvas)
+
+                // Branding and customer details appear only on the first page.
+                if (pageIndex == 0) {
+                    drawHeader(canvas, logo, wordmark)
+                    drawCustomerSection(canvas)
+                }
+
+                // Continuation pages start near the top and contain item rows only.
+                val tableBottom = drawTable(
+                    canvas,
+                    itemsForPage,
+                    pageOffsets[pageIndex],
+                    tableTop,
+                    showHeader = showHeader
+                )
+
+
+// Draw totals/signatures immediately after the final table.
+                // Anchor the footer independently to the bottom of the PDF page.
+                if (pageIndex == pageItems.lastIndex) {
+                    // Leave approximately 2–3 physical pixels between the table and totals.
+                    // Design coordinates are scaled by 595 / 1089, so 5 design units
+                    // render as about 2.7 PDF pixels.
+                    val totalsShift = (tableBottom + 5f) - 1080f
+
+                    // Move totals and signatures as one group, preserving their spacing.
+                    canvas.save()
+                    canvas.translate(0f, totalsShift)
+                    drawTotalsAndSignatures(canvas)
+                    canvas.restore()
+
+                    // The design coordinates are scaled to pageWidth. Calculate the
+                    // usable page height in design units and place the footer 20 units
+                    // above the physical page edge, regardless of which page is final.
+                    val pageDesignHeight = pageHeight.toFloat() / scale
+                    val footerShift = pageDesignHeight - 1580f - 20f
+                    canvas.save()
+                    canvas.translate(0f, footerShift)
+                    drawFooter(canvas)
+                    canvas.restore()
+                }
+
                 canvas.restore()
                 doc.finishPage(page)
             }
@@ -2795,7 +3137,8 @@ class MainActivity : ComponentActivity() {
                 }
                 pages.addView(image, LinearLayout.LayoutParams(-1, -2))
                 if (pageIndex < renderer.pageCount - 1) {
-                    pages.addView(View(this), LinearLayout.LayoutParams(-1, dp(12)))
+                    // Keep the scrolling preview visually continuous between pages.
+                    pages.addView(View(this), LinearLayout.LayoutParams(-1, dp(1)))
                 }
             }
             renderer.close()
